@@ -141,16 +141,14 @@ def prep_reference(raw):
         _ffmpeg(["-i", src, "-t", str(REF_MAX_SECS), "-ac", "1", "-ar", str(SR),
                  "-f", "wav", out])
         wav = open(out, "rb").read()
-        d = _ffmpeg(["-i", out, "-f", "null", "-"], timeout=60)
-        dur = 0.0
+        # duration straight from the WAV header (we forced 24 kHz mono s16)
+        import io
+        import wave
         try:
-            import re
-            m = re.findall(r"time=(\d+):(\d+):(\d+\.?\d*)", d.stderr or "")
-            if m:
-                h, mnt, s = m[-1]
-                dur = int(h) * 3600 + int(mnt) * 60 + float(s)
+            with wave.open(io.BytesIO(wav), "rb") as w:
+                dur = w.getnframes() / float(w.getframerate() or SR)
         except Exception:
-            pass
+            dur = 0.0
         if dur < 0.5:
             raise RuntimeError("that audio has no speech in it (too short)")
         return wav, round(dur, 1)
