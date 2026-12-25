@@ -24,7 +24,10 @@ carried over as far as the model allows.
 - 🧹 **Cleanup + best-speech selection**: silence trim → high-pass → gentle
   denoise → loudnorm, then the clearest ~25 s of speech is cloned.
   `/mode faithful` instead keeps your contiguous natural delivery & timing.
-- 🧩 **Multi-audio learning (`/stack`)** — send many clips; each is graded and
+- 🧩 **Multi-audio learning (`/stackmode on`, then `/stack`)** — stacking is
+  **OFF by default**: each voice note simply replaces the staged voice, no
+  stacking prompts. ON = clips pile into a pool and buttons offer Add/Done.
+  `/stackmode off` cancels any active session too. Send many clips; each is graded and
   pooled (`state/clips/<pool>/`, sealed). Training aggregates the best speech
   runs *across all clips* round-robin (no single recording dominates, noisy
   runs rejected, duplicate transcripts de-duplicated) into one ~30 s composite
@@ -74,6 +77,9 @@ carried over as far as the model allows.
   for every clone (Pollinations, keyless, $0).
 - 👍/👎 buttons on every clone: 👍 saves those settings as best-for-that-voice,
   👎 auto-retries one quality notch clearer and learns from the retry.
+- 🔄 `/restart` cleanly restarts the bot process (settings/state already
+  sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
+  stacking toggle described above.
 - 📜 `/history` + `/redo <n>`, `/repeat`, `/batch` (.txt file → zip of voice
   notes), reply-to-a-voice-note cloning, file+caption one-shot cloning.
 
@@ -183,6 +189,7 @@ STATE (must survive the 5-minute slices)
 - state/meta.enc = SealedBox(json settings per chat: speed, quality, style,
   lang, pronunciations, pronounce_voice, best, autofix, history,
   last_text/last_voice/last_clone, await_name, retrain(+lang), train_mode,
+  stack_on, collect{pool,name,lang,action,clip_ids},
   expected_text, last_report, suggest_name).
 - Workflow final steps: git add -A state/, commit "state: ...", pull --rebase,
   push (if: always()); then chain next run (if: success()).
@@ -202,6 +209,7 @@ BOT BEHAVIOUR
   /speed /style /quality /polish /autofix /sayas <style>: <text>
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
+  /stackmode [on|off] /stacking /restart
   /history /redo <n> /repeat /batch (caption on .txt file)
 - Voice intake: voice note, audio file/document, or replying to one with text.
   File+caption clones the caption immediately. After staging, send inline
@@ -215,6 +223,17 @@ BOT BEHAVIOUR
   deduped transcripts, timing averaged) and trains/saves + preview;
   /cancelstack discards only this session's clips; /pool <name> lists clips.
   Plain staged text aggregation uses the pending pool composite.
+  STACKING TOGGLE: stack_on defaults OFF. OFF = each new voice note REPLACES
+  the pending pool (single-clip staged voice), only Keep/Save/Discard buttons
+  shown, /stack and /add refuse with a "/stackmode on" hint, stale collect
+  sessions from older versions are ignored+cleared, and /retrain falls back
+  to legacy single-clip immediate retrain. ON = clips append to pools,
+  Add/Done buttons shown, explicit sessions work. /stackmode off cancels the
+  active session (pending pool cleared / session clips deleted from named
+  pools; saved voices+pools untouched). /restart (owner only) sends a notice
+  then hard-exits(0) after 1.5 s — the workflow persist(if: always)+chain
+  (if: success) steps relaunch a fresh slice; all state writes are already
+  synchronous/sealed so nothing is lost except in-flight clones.
 - Read-aloud scripts (ElevenLabs-style onboarding): stored expected_text per
   chat; the doctor report then includes transcript and match % =
   SequenceMatcher ratio of normalized words vs the script. Include a

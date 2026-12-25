@@ -98,7 +98,8 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "delete", "remove", "rename", "retrain", "speed", "style",
             "quality", "repeat", "history", "redo", "batch", "lang",
             "pronounce", "mode", "to", "autotranslate", "stack", "collect",
-            "add", "done", "cancelstack", "pool"}
+            "add", "done", "cancelstack", "pool", "stackmode", "stacking",
+            "restart"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -374,8 +375,9 @@ grade 🩺 + transcript 📝 back. Tips:
   Hinglish · random). Record yourself reading one; bot scores your match %
 • Language is auto-detected from your recording (Whisper + script check) —
   if it guesses wrong, set `/lang hi|te|ta|en` before sending the clip
-• `/stack` — send MANY clips one by one, then `/done`: it learns from
-  the best speech across *all* clips (stronger than one recording)
+• `/stackmode on` then `/stack` — stacking: send MANY clips one by one,
+  then `/done` learns from the best speech across *all* clips. OFF (default)
+  = each voice note simply replaces the staged one, no stacking at all
 • `/mode faithful` — keep natural timing · `/mode clean` — clearest speech
 
 ━━━━━━━━━━━━━━━
@@ -413,6 +415,8 @@ Your speaking pace & pauses are measured and matched automatically.
 *5 · HANDY EXTRAS* 🧰
 • `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
 • `/batch` — caption a .txt file: get a zip of voice notes back
+• `/stackmode on|off` — stacking toggle (see section 1)
+• `/restart` — restart the bot process (fresh slice, settings kept)
 • `/doctor` — last recording grade + tips · `/transcript <text>` — fix a
   mis-heard transcript · `/status` — voices + settings at a glance
 • 👍/👎 on any voice reply — 👍 remembers that voice's best settings,
@@ -1941,6 +1945,15 @@ ASK_MARKUP = {"inline_keyboard": [
      {"text": "✅ Done stacking", "callback_data": "vc_done"}],
     [{"text": "🗑 Discard stack", "callback_data": "vc_discard"}],
 ]}
+ASK_MARKUP_SINGLE = {"inline_keyboard": [
+    [{"text": "💾 Keep & name it", "callback_data": "vc_keep"},
+     {"text": "💾 Save as voice", "callback_data": "vc_keep_auto"}],
+    [{"text": "🗑 Discard", "callback_data": "vc_discard"}],
+]}
+
+
+def stacking_on(chat_id):
+    return bool(chat_settings(chat_id).get("stack_on"))
 STACK_MARKUP = {"inline_keyboard": [
     [{"text": "✅ Done stacking — train voice", "callback_data": "vc_done"},
      {"text": "🎙 Add another clip", "callback_data": "vc_another"}],
@@ -1953,16 +1966,25 @@ def ask_what_next(chat_id, dur, cloned=False, count=1):
     update_setting(chat_id, suggest_name=sug)
     head = "🎙 Cloned!" if cloned else f"🎙 Voice received ({dur} s)."
     clips = f" · 🧩 {count} clips stacked" if count > 1 else ""
-    send(chat_id, head + clips + f"\n\nTap below to *keep* it (ready-made "
-                        f"`/{sug}`, or your own name), *add more clips* and "
-                        "stack them into a stronger voice, or just send text "
-                        "now to use it once. /save <name> works too.",
-         markup=ASK_MARKUP)
+    if stacking_on(chat_id):
+        body = (f"\n\nTap below to *keep* it (ready-made `/{sug}`, or your own "
+                "name), *add more clips* and stack them into a stronger "
+                "voice, or just send text now to use it once. /save <name> works too.")
+        markup = ASK_MARKUP
+    else:
+        body = (f"\n\nTap below to *keep* it (ready-made `/{sug}`, or your own "
+                "name), or just send text now to use it once. "
+                "(/stackmode on = stack multiple clips into one voice.)")
+        markup = ASK_MARKUP_SINGLE
+    send(chat_id, head + clips + body, markup=markup)
 
 
 def _active_collect(chat_id):
-    """Current stacking session, converting legacy retrain settings if present."""
+    """Current stacking session, converting legacy retrain settings if present.
+    Empty when stacking is OFF (stale sessions are ignored, never auto-applied)."""
     st = chat_settings(chat_id)
+    if not st.get("stack_on"):
+        return {}
     coll = dict(st.get("collect") or {})
     if not coll and st.get("retrain"):
         coll = {"pool": pool_key_for(st["retrain"], st.get("retrain_lang")),
@@ -1971,8 +1993,61 @@ def _active_collect(chat_id):
     return coll
 
 
+def cmd_stackmode(chat_id, arg):
+    a = (arg or "").strip().lower()
+    if a in ("on", "true", "yes"):
+        update_setting(chat_id, stack_on=True)
+        send(chat_id, "🧩 *Stacking ON* — voice notes pile into one pooled voice "
+                      "and train together.\n/stack starts a session · /add <name> "
+                      "appends to a saved voice · new clips offer Add/Done buttons.\n"
+                      "/stackmode off turns it fully off again.")
+        return
+    if a in ("off", "false", "no"):
+        coll = _active_collect(chat_id)
+        pool = coll.get("pool") or "pending"
+        if pool == "pending":
+            clear_pending()
+        else:
+            for cid in coll.get("clip_ids") or []:
+                delete_clip(pool, cid)
+        update_setting(chat_id, stack_on=False, collect=None, train_mode=None,
+                       retrain=None, retrain_lang=None, await_name=None)
+        send(chat_id, "🧩 *Stacking OFF* — every voice note now replaces the staged "
+                      "voice (single-clip mode, no stacking buttons). "
+                      "Any active stacking session was cancelled and its "
+                      "session clips discarded; saved voices untouched. "
+                      "/stackmode on re-enables.")
+        return
+    if a in ("", "status"):
+        state = "ON" if stacking_on(chat_id) else "OFF"
+        pend = len(load_pending_pool(chat_id))
+        send(chat_id, f"🧩 Stacking: *{state}*\n"
+                      + ("Voice notes pile into one pooled voice; /done trains from all clips."
+                         if state == "ON" else
+                         "Each voice note replaces the staged voice (single-clip mode). "
+                         "No stacking buttons, /stack and /add are paused.")
+                      + f"\nStaged clips now: {pend}\n/stackmode on|off to change.")
+        return
+    send(chat_id, "Usage: /stackmode on · /stackmode off · /stackmode (status)")
+
+
+def _hard_exit():
+    os._exit(0)   # workflow persist step (if: always) + chain step (if: success) relaunch a fresh slice
+
+
+def cmd_restart(chat_id):
+    send(chat_id, "🔄 Restarting the bot… back in a few seconds. "
+                  "Saved voices and settings are already stored safely.")
+    log.warning("restart requested by chat %s", chat_id)
+    threading.Timer(1.5, _hard_exit).start()
+
+
 def finish_collection(chat_id):
     """Train from the stacked pool: pending -> preview+ask, named -> save+preview."""
+    if not stacking_on(chat_id):
+        update_setting(chat_id, collect=None)
+        send(chat_id, "🧩 Stacking is OFF — nothing to finish. /stackmode on to enable stacking.")
+        return
     coll = _active_collect(chat_id)
     pool = coll.get("pool") or "pending"
     name = coll.get("name")
@@ -2013,6 +2088,9 @@ def finish_collection(chat_id):
 
 
 def cmd_stack(chat_id, arg, add_only=False):
+    if not stacking_on(chat_id):
+        send(chat_id, "🧩 Stacking is OFF — turn it on first: /stackmode on")
+        return
     tokens = (arg or "").split()
     name, lang = None, None
     if tokens:
@@ -2149,12 +2227,15 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
         send(chat_id, f"⚠️ Couldn't read that audio: {e}")
         return
     # stacking session? explicit /stack|/add|/retrain > legacy retrain > pending pool
-    collect = dict(st.get("collect") or {})
-    if not collect and st.get("retrain"):
+    stack_on = bool(st.get("stack_on"))
+    collect = dict(st.get("collect") or {}) if stack_on else {}
+    if not collect and stack_on and st.get("retrain"):
         collect = {"pool": pool_key_for(st["retrain"], st.get("retrain_lang")),
                    "name": st["retrain"], "lang": st.get("retrain_lang"),
                    "action": "retrain", "clip_ids": []}
     pool = collect.get("pool") or "pending"
+    if not collect and not stack_on:
+        clear_pending()   # single-clip mode: newest note replaces the staged voice
     cid = save_clip(pool, wav, {"chat": chat_id, "ts": time.time(), "dur": dur,
                                 "ref_text": report.get("transcript", ""),
                                 "grade": report.get("grade"),
@@ -2172,6 +2253,7 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
         upd["collect"] = collect   # train_mode persists for the whole session
     else:
         upd["train_mode"] = None
+        upd["collect"] = None   # clear any stale stacking session
     update_setting(chat_id, **upd)
     send(chat_id, format_report(report))
 
@@ -2190,6 +2272,34 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
                       "Send more clips, or tap Done / /done to train from all of them.",
              markup=STACK_MARKUP)
         return
+
+    if st.get("retrain"):
+        # stacking OFF legacy path: this single clip re-trains immediately
+        target = st["retrain"]
+        lang_code = (st.get("retrain_lang") or report.get("lang_code")
+                     or dominant_lang_code(report.get("transcript", "")))
+        rmeta = {"chat": chat_id, "dur": dur, "ref_text": report.get("transcript", ""),
+                 "grade": report.get("grade"), "lang": lang_code,
+                 "mode": report.get("mode", "clean"), "timing": report.get("timing")}
+        store_trained_voice(chat_id, target, wav, dur,
+                            ref_text=report.get("transcript", ""),
+                            grade=report.get("grade"), lang_code=lang_code,
+                            mode=report.get("mode", "clean"),
+                            timing=report.get("timing"))
+        update_setting(chat_id, collect=None, train_mode=None, retrain=None,
+                       retrain_lang=None, last_voice=target, await_name=None)
+        clear_pending()
+        lang_note = (f" ({LANG_CODES.get(lang_code, lang_code)} variant)"
+                     if lang_code and lang_code != "en" else "")
+        send(chat_id, f"✅ `/{target}` re-trained from this clip ({dur} s){lang_note}. Preview:")
+        if caption and caption.strip():
+            clone_speech(chat_id, caption.strip(), wav, voice_name=target,
+                         ref_text=report.get("transcript", ""), voice_meta=rmeta)
+        else:
+            preview_voice(chat_id, target, wav,
+                          ref_text=report.get("transcript", ""), voice_meta=rmeta)
+        return
+
     if caption and caption.strip():
         send(chat_id, "🎙 cloning your caption…")
         do_clone(chat_id, caption)
@@ -2390,6 +2500,9 @@ def cmd_status(chat_id):
     vs = list_voices(chat_id)
     lines.append(f"📚 Named voices: {len(vs)}"
                  + (f" ({', '.join('/' + n for n, _, _ in vs[:8])})" if vs else ""))
+    _stack_on = bool(chat_settings(chat_id).get("stack_on"))
+    lines.append(f"🧩 Stacking: {'ON' if _stack_on else 'OFF'} "
+                 f"(/stackmode {'off' if _stack_on else 'on'})")
     st = chat_settings(chat_id)
     if st.get("last_voice"):
         lines.append(f"🔁 Last used: /{st['last_voice']}")
@@ -2577,13 +2690,20 @@ def cmd_mode(chat_id, arg):
                       f"({'natural pauses/pace kept' if tokens[0] == 'faithful' else 'clearest speech selected'}).")
         return
     if len(tokens) == 2 and tokens[1] in ("clean", "faithful") and valid_name(tokens[0]):
-        update_setting(chat_id, train_mode=tokens[1],
-                       collect={"pool": pool_key_for(valid_name(tokens[0])),
-                                "name": valid_name(tokens[0]), "lang": None,
-                                "action": "retrain", "clip_ids": []},
-                       retrain=None, retrain_lang=None, await_name=None)
-        send(chat_id, f"🧩 Stacking re-train for `/{tokens[0]}` in "
-                      f"*{tokens[1]}* mode: send voice note(s), then /done.")
+        if stacking_on(chat_id):
+            update_setting(chat_id, train_mode=tokens[1],
+                           collect={"pool": pool_key_for(valid_name(tokens[0])),
+                                    "name": valid_name(tokens[0]), "lang": None,
+                                    "action": "retrain", "clip_ids": []},
+                           retrain=None, retrain_lang=None, await_name=None)
+            send(chat_id, f"🧩 Stacking re-train for `/{tokens[0]}` in "
+                          f"*{tokens[1]}* mode: send voice note(s), then /done.")
+        else:
+            update_setting(chat_id, train_mode=tokens[1], retrain=valid_name(tokens[0]),
+                           retrain_lang=None, collect=None, await_name=None)
+            send(chat_id, f"🎙 Send a new voice note now to re-train `/{tokens[0]}` in "
+                          f"*{tokens[1]}* mode from that single clip "
+                          f"(stacking OFF — /stackmode on to stack many).")
         return
     if len(tokens) == 1 and valid_name(tokens[0]):
         entries = [e for e in voice_entries(chat_id) if e["name"] == tokens[0]]
@@ -2664,6 +2784,9 @@ def dispatch_callback(cb):
             else:
                 name = chat_settings(chat_id).get("suggest_name") or next_suggested_name(chat_id)
                 save_named(chat_id, name)
+        elif data == "vc_another" and not stacking_on(chat_id):
+            send(chat_id, "🧩 Stacking is OFF — turn it on with /stackmode on "
+                          "to stack multiple clips into one voice.")
         elif data == "vc_another":
             coll = _active_collect(chat_id)
             if not coll:
@@ -2826,12 +2949,13 @@ def dispatch(msg):
                 if not nm:
                     send(chat_id, "Usage: /retrain <name> [lang] [faithful|clean] — then send the new voice note.")
                 else:
-                    kw = {"await_name": None, "retrain": None, "retrain_lang": None}
-                    notes, lang_code = [], None
+                    kw = {"await_name": None, "retrain": None, "retrain_lang": None,
+                          "collect": None}
+                    notes, lang_code, mode_tok = [], None, None
                     for tok in p[1:]:
                         low = tok.lower()
                         if low in ("faithful", "clean"):
-                            kw["train_mode"] = low
+                            mode_tok = low
                             notes.append(low + " mode")
                         else:
                             code = parse_lang_token(low)
@@ -2842,13 +2966,26 @@ def dispatch(msg):
                                 send(chat_id, f"❌ Unknown token `{tok}` — language codes "
                                                "hi|te|ta|en… or faithful|clean.")
                                 return
-                    kw["collect"] = {"pool": pool_key_for(nm, lang_code), "name": nm,
-                                     "lang": lang_code, "action": "retrain",
-                                     "clip_ids": []}
-                    update_setting(chat_id, **kw)
-                    extra = f" ({', '.join(notes)})" if notes else ""
-                    send(chat_id, f"🧩 Stacking re-train for `/{nm}`{extra}: send one or "
-                                  f"more voice notes, then /done. /script for a text to read.")
+                    if stacking_on(chat_id):
+                        kw["collect"] = {"pool": pool_key_for(nm, lang_code), "name": nm,
+                                         "lang": lang_code, "action": "retrain",
+                                         "clip_ids": []}
+                        if mode_tok:
+                            kw["train_mode"] = mode_tok
+                        update_setting(chat_id, **kw)
+                        extra = f" ({', '.join(notes)})" if notes else ""
+                        send(chat_id, f"🧩 Stacking re-train for `/{nm}`{extra}: send one or "
+                                      f"more voice notes, then /done. /script for a text to read.")
+                    else:
+                        kw["retrain"] = nm
+                        kw["retrain_lang"] = lang_code
+                        if mode_tok:
+                            kw["train_mode"] = mode_tok
+                        update_setting(chat_id, **kw)
+                        extra = f" ({', '.join(notes)})" if notes else ""
+                        send(chat_id, f"🎙 Send a new voice note now to re-train `/{nm}`{extra} "
+                                      f"from that single clip (stacking is OFF — /stackmode on "
+                                      f"to stack many clips). /script for a text to read.")
             elif cmd == "/use":
                 p = arg.split(None, 1)
                 if len(p) < 2:
@@ -2957,6 +3094,10 @@ def dispatch(msg):
                 cmd_cancel_stack(chat_id)
             elif cmd == "/pool":
                 cmd_pool(chat_id, arg)
+            elif cmd in ("/stackmode", "/stacking"):
+                cmd_stackmode(chat_id, arg)
+            elif cmd == "/restart":
+                cmd_restart(chat_id)
             elif cmd == "/to":
                 p = arg.split(None, 1)
                 code = parse_lang_token(p[0]) if p else None
