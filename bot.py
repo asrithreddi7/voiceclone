@@ -78,6 +78,8 @@ KEY_PUB = os.path.join(STATE_DIR, "key.pub")
 PENDING_ENC = os.path.join(STATE_DIR, "pending.enc")
 LEGACY_REF_ENC = os.path.join(STATE_DIR, "ref.enc")   # v1 state, migrated on load
 VOICES_DIR = os.path.join(STATE_DIR, "voices")
+CLIPS_DIR = os.path.join(STATE_DIR, "clips")   # multi-audio pools: clips/<pool>/<id>.enc
+POOL_MAX_CLIPS = 20
 META_ENC = os.path.join(STATE_DIR, "meta.enc")
 RUN_SECS = int(os.environ.get("RUN_SECS", "0"))   # >0: exit after N seconds (slice mode)
 
@@ -95,7 +97,8 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "samples", "practice", "voices", "library", "list", "save", "use",
             "delete", "remove", "rename", "retrain", "speed", "style",
             "quality", "repeat", "history", "redo", "batch", "lang",
-            "pronounce", "mode", "to", "autotranslate"}
+            "pronounce", "mode", "to", "autotranslate", "stack", "collect",
+            "add", "done", "cancelstack", "pool"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -342,40 +345,59 @@ PRACTICE_LINES = [
     "Please remember to water the plants, feed the cat, and lock the back door.",
 ]
 
-HELP = """🎙 *VoiceClone* — speak in any voice
+HELP = """🎙 *VoiceClone* — any voice, speaking any text
 
-*New voice?* /script — pick a read-aloud script (short/full/consent/random),
-record yourself reading it, send the voice note. The bot grades the
-recording, transcribes it, and tells you how well you matched the script.
+━━━━━━━━━━━━━━━
+*1 · TEACH IT A VOICE* 🎓
+Send a voice note or audio file (up to 60 s). You get a recording
+grade 🩺 + transcript 📝 back. Tips:
+• `/script` — read-aloud texts (short · full · consent · Hindi ·
+  Hinglish · random). Record yourself reading one; bot scores your match %
+• `/stack` — send MANY clips one by one, then `/done`: it learns from
+  the best speech across *all* clips (stronger than one recording)
+• `/mode faithful` — keep natural timing · `/mode clean` — clearest speech
 
-*Quick clone:* send a voice note (or audio file), then send any text.
-File *with caption* = both in one message. Replying to a voice note with
-text also works.
+━━━━━━━━━━━━━━━
+*2 · SAVE & REUSE VOICES* 💾
+After a clip, tap 💾 to keep it — or:
+• `/save <name>` — save staged clips as `/<name>`
+• `/<name> <text>` — speak in that voice, e.g. `/rahul Hello!`
+• `/voices` — your voice list · `/pool <name>` — its stacked clips
+• `/add <name>` — stack MORE clips onto a saved voice, anytime
+• `/retrain <name> [lang] [faithful|clean]` — rebuild a voice from new clips
+• `/delete <name>` · `/rename <old> <new>` · `/forget` (clear staged) ·
+  `/forget all` (wipe everything)
 
-*Named voices:* tap 💾 after sending a voice (or /save <name>), then
-/<name> <text> anytime. /voices lists · /retrain <name> replaces a voice ·
-/delete, /rename, /forget manage them.
+━━━━━━━━━━━━━━━
+*3 · QUICK CLONE (no saving)* ⚡
+Voice note → any text. Or file *with caption* = both in one message.
+Reply to someone's voice note with your text = clones that voice.
 
-*Sound better:* /style whisper|excited|calm… · /quality low|balanced|high ·
-/speed 0.7–1.3 · /polish <text> AI-rewrites it speakable · /autofix on
-Numbers, dates, money and abbreviations are fixed automatically.
+━━━━━━━━━━━━━━━
+*4 · MAKE IT SOUND RIGHT* 🎛
+• `/lang hi|te|ta|en|auto` — language for your clones (auto = detect)
+• `/to hi <text>` — translate to Hindi, then speak it in the voice
+• `/autotranslate on` — auto-translate other-language texts to your /lang
+• `/pronounce schedule=sked-jool` — teach YOUR pronunciation of a word
+  (add a voice: `/pronounce rahul.schedule=sked-jool`)
+• `/style whispering|excited|calm…` — delivery mood for future clones
+• `/sayas excited: <text>` — one-off mood, just for that line
+• `/quality low|balanced|high` — speed vs clarity · `/speed 0.9` — pace
+• `/polish <text>` — AI rewrites it speakable, then clones ·
+  `/autofix on` — polish every text automatically
+Numbers, dates, money, % and abbreviations are spoken correctly for you.
+Your speaking pace & pauses are measured and matched automatically.
 
-*Languages & accent:* Hindi, Telugu, Tamil, Hinglish and more are detected
-automatically (force with /lang hi|en|te|auto). Train the same voice per
-language: /retrain <name> hi, then send a Hindi clip — the bot picks the
-matching recording per message. /pronounce word=respelling teaches it YOUR
-way of saying a word. /mode faithful|/mode clean chooses natural-timing vs
-cleanest-speech training; your speaking pace is measured and matched.
-Roman Hinglish is converted to Devanagari before speaking (loanwords stay
-English). Translate-then-speak: /to hi <English text> · /autotranslate on
-(auto-translates to your /lang language). Punctuation rules are applied:
-dashes, colons, brackets and ellipses become natural pauses.
+━━━━━━━━━━━━━━━
+*5 · HANDY EXTRAS* 🧰
+• `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
+• `/batch` — caption a .txt file: get a zip of voice notes back
+• `/doctor` — last recording grade + tips · `/transcript <text>` — fix a
+  mis-heard transcript · `/status` — voices + settings at a glance
+• 👍/👎 on any voice reply — 👍 remembers that voice's best settings,
+  👎 auto-retries one notch clearer
 
-*More:* /history + /redo <n> · /repeat · /batch (txt file → zip of voice
-notes) · /doctor (last recording grade) · /transcript <fixed text>
-Rate any clone with 👍/👎 — the bot remembers each voice's best settings.
-
-Personal use only — clone voices you have permission to use."""
+Personal use only 🎧 — clone voices you have permission to use."""
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("voiceclone")
@@ -577,20 +599,19 @@ def doctor_grade(m):
     return grade, tips
 
 
-def select_best_speech(wav_bytes, target_secs=25.0):
-    """Keep the clearest speech runs (up to ~target_secs), joined with short gaps."""
+def _speech_runs(wav_bytes):
+    """-> (samples, params, [{score,a,b}]) speech runs in chronological order."""
     samples, params = _samples(wav_bytes)
     if samples is None or not len(samples):
-        return wav_bytes
+        return None, None, []
     sr = params.framerate
     win = max(1, int(sr * 0.1))
     dbs = _window_dbs(samples, sr)
     if not dbs:
-        return wav_bytes
+        return samples, params, []
     noise = _pct(sorted(dbs), 0.10)
     thresh = min(-32.0, max(-58.0, noise + 12.0))
     speech = [d > thresh for d in dbs]
-    # runs of speech, merging gaps <=0.3 s
     runs, i = [], 0
     while i < len(speech):
         if not speech[i]:
@@ -614,23 +635,14 @@ def select_best_speech(wav_bytes, target_secs=25.0):
             clip_frac = (sum(1 for x in seg if abs(x) >= 32760) / len(seg)) if seg else 0
             score = ((end - i) * 0.1) * (0.5 + max(0.0, mean_db - noise) / 25.0) \
                 * (1 - min(0.9, clip_frac * 20))
-            runs.append((score, i * win, end * win))
+            runs.append({"score": score, "a": i * win, "b": end * win})
         i = j
-    if not runs:
-        return wav_bytes
-    runs.sort(key=lambda r: -r[0])
-    picked, total = [], 0.0
-    for score, a, b in runs:
-        dur = (b - a) / sr
-        if total >= target_secs:
-            break
-        if total + dur > target_secs + 5 and picked:
-            continue
-        picked.append((a, b))
-        total += dur
-    if not picked or total < 2.0:
-        return wav_bytes
-    picked.sort()
+    return samples, params, runs
+
+
+def _join_sample_runs(samples, params, picked):
+    """picked: [(a,b)] sample-index ranges, chronological. Joins with 0.2 s gaps."""
+    sr = params.framerate
     gap = array("h", [0] * int(sr * 0.2))
     out = array("h")
     for k, (a, b) in enumerate(picked):
@@ -644,6 +656,124 @@ def select_best_speech(wav_bytes, target_secs=25.0):
         w.setframerate(sr)
         w.writeframes(out.tobytes())
     return buf.getvalue()
+
+
+def select_best_speech(wav_bytes, target_secs=25.0):
+    """Keep the clearest speech runs (up to ~target_secs), joined with short gaps."""
+    samples, params, runs = _speech_runs(wav_bytes)
+    if samples is None or not runs:
+        return wav_bytes
+    sr = params.framerate
+    picked, total = [], 0.0
+    for r in sorted(runs, key=lambda r: -r["score"]):
+        dur = (r["b"] - r["a"]) / sr
+        if total >= target_secs:
+            break
+        if total + dur > target_secs + 5 and picked:
+            continue
+        picked.append((r["a"], r["b"]))
+        total += dur
+    if not picked or total < 2.0:
+        return wav_bytes
+    picked.sort()
+    return _join_sample_runs(samples, params, picked)
+
+
+def _combined_meta(clips, dur):
+    """Aggregate timing/transcript/grade metadata across pool clips."""
+    texts, seen = [], set()
+    for c in clips:
+        t = (c["meta"].get("ref_text") or "").strip()
+        key = re.sub(r"\W+", " ", t.lower()).strip()
+        if t and key not in seen:
+            seen.add(key)
+            texts.append(t)
+    words = sum(((c["meta"].get("timing") or {}).get("words")
+                or len((c["meta"].get("ref_text") or "").split())) for c in clips)
+    speech_secs, pause_weighted, pause_total = 0.0, 0.0, 0.0
+    for c in clips:
+        t = c["meta"].get("timing") or {}
+        w = t.get("words") or len((c["meta"].get("ref_text") or "").split())
+        speech_secs += (w / t["wps"]) if t.get("wps") else float(c["meta"].get("dur") or 0)
+        d = float(c["meta"].get("dur") or 0)
+        pause_weighted += float(t.get("pause_pct") or 0) * d
+        pause_total += d
+    wps = round(words / speech_secs, 2) if speech_secs and words else 0.0
+    timing = {"words": words, "wps": wps,
+              "pause_pct": round(pause_weighted / pause_total, 1) if pause_total else 0.0,
+              "pace_speed": round(min(1.25, max(0.85, (wps / 2.5) if wps else 1.0)), 2)}
+    # dominant clip language by total duration
+    lang_dur = {}
+    for c in clips:
+        lang = c["meta"].get("lang") or dominant_lang_code(c["meta"].get("ref_text", ""))
+        if lang:
+            lang_dur[lang] = lang_dur.get(lang, 0.0) + float(c["meta"].get("dur") or 0)
+    grade = max(clips, key=lambda c: float(c["meta"].get("dur") or 0))["meta"].get("grade")
+    return {"dur": round(dur, 1), "ref_text": " ".join(texts)[:1500],
+            "grade": grade, "timing": timing,
+            "lang": max(lang_dur, key=lang_dur.get) if lang_dur else None,
+            "mode": "multi" if len(clips) > 1 else clips[0]["meta"].get("mode", "clean"),
+            "ts": max(float(c["meta"].get("ts", 0)) for c in clips),
+            "_count": len(clips),
+            "_clip_ids": [c["id"] for c in clips]}
+
+
+def aggregate_clips(clips, target_secs=30.0):
+    """Build ONE composite reference wav from many clips.
+
+    Round-robin by clip (best run of clip1, best of clip2, ... then next
+   best) so no single recording dominates; runs sorted back into order.
+    Returns (wav_bytes, combined_meta) or (None, None).
+    """
+    if not clips:
+        return None, None
+    if len(clips) == 1:
+        meta = dict(clips[0]["meta"])
+        meta.setdefault("_count", 1)
+        meta.setdefault("_clip_ids", [clips[0]["id"]])
+        return clips[0]["wav"], meta
+    per_clip, clip_samples, sr = [], [], SR
+    for idx, c in enumerate(clips):
+        samples, params, runs = _speech_runs(c["wav"])
+        clip_samples.append(samples)
+        if params is not None:
+            sr = params.framerate
+        per_clip.append(sorted(
+            [(r["score"], r["a"], r["b"], idx) for r in runs], key=lambda r: -r[0]))
+    ordered = []
+    for rank in range(max((len(x) for x in per_clip), default=0)):
+        for lst in per_clip:
+            if rank < len(lst):
+                ordered.append(lst[rank])
+    picked, total = [], 0.0
+    for score, a, b, idx in ordered:
+        if clip_samples[idx] is None:
+            continue
+        dur = (b - a) / sr
+        if total >= target_secs:
+            break
+        if picked and total + dur > target_secs + 5:
+            continue
+        picked.append((idx, a, b))
+        total += dur
+    if not picked or total < 2.0:
+        wav = concat_wavs([c["wav"] for c in clips])
+        return wav, _combined_meta(clips, _wav_duration(wav))
+    picked.sort(key=lambda x: (x[0], x[1]))
+    gap = array("h", [0] * int(sr * 0.2))
+    out = array("h")
+    for k, (idx, a, b) in enumerate(picked):
+        if k:
+            out.extend(gap)
+        out.extend(clip_samples[idx][a:b])
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(out.tobytes())
+    wav = buf.getvalue()
+    return wav, _combined_meta(clips, _wav_duration(wav))
 
 
 _WHISPER = {"model": None}
@@ -1104,22 +1234,97 @@ def _unpack(data):
         return None, None
 
 
-def save_pending(wav_bytes, meta):
-    save_blob(PENDING_ENC, _pack(meta, wav_bytes))
+def clip_path(pool, cid):
+    return os.path.join(CLIPS_DIR, pool, f"{cid}.enc")
 
 
-def load_pending():
+def save_clip(pool, wav_bytes, meta, cid=None):
+    """Append one clip to a pool ('pending' or '<name>' / '<name>__<lang>')."""
+    cid = cid or str(time.time_ns())
+    save_blob(clip_path(pool, cid), _pack(meta, wav_bytes))
+    return cid
+
+
+def load_pool(pool, chat_id=None):
+    """-> [{id, meta, wav}] chronological. chat_id filters by owner if given."""
+    d = os.path.join(CLIPS_DIR, pool)
+    out = []
+    if os.path.isdir(d):
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".enc"):
+                continue
+            meta, wav = _unpack(load_blob(os.path.join(d, fn)))
+            if wav is None or meta is None:
+                continue
+            if chat_id is not None and meta.get("chat") != chat_id:
+                continue
+            out.append({"id": fn[:-4], "meta": meta, "wav": wav})
+    out.sort(key=lambda c: float(c["meta"].get("ts", 0)))
+    return out[:POOL_MAX_CLIPS]
+
+
+def delete_clip(pool, cid):
+    try:
+        os.remove(clip_path(pool, cid))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def clear_pool(pool):
+    d = os.path.join(CLIPS_DIR, pool)
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            try:
+                os.remove(os.path.join(d, fn))
+            except OSError:
+                pass
+
+
+def pool_key_for(name=None, lang=None):
+    if not name:
+        return "pending"
+    return f"{name}__{lang}" if lang and lang != "en" else name
+
+
+def _load_pending_single():
+    """Legacy single-file pending voice (pending.enc / ref.enc)."""
     path = PENDING_ENC if os.path.exists(PENDING_ENC) else LEGACY_REF_ENC
     meta, wav = _unpack(load_blob(path))
     if wav is None:
-        return None, None
+        return []
     if time.time() - float(meta.get("ts", 0)) > PENDING_TTL_SECS:
-        clear_pending()
+        return []
+    return [{"id": "legacy", "meta": meta, "wav": wav}]
+
+
+def load_pending_pool(chat_id=None):
+    clips = load_pool("pending", chat_id)
+    if clips:
+        # expire the whole staging pool 24 h after its FIRST clip
+        if time.time() - float(clips[0]["meta"].get("ts", 0)) > PENDING_TTL_SECS:
+            clear_pool("pending")
+            return []
+        return clips
+    return _load_pending_single()
+
+
+def save_pending(wav_bytes, meta):
+    """Append a clip to the pending pool (stacking)."""
+    return save_clip("pending", wav_bytes, meta)
+
+
+def load_pending():
+    """Aggregated staged voice -> (meta, wav). Meta carries _count/_clip_ids."""
+    clips = load_pending_pool()
+    if not clips:
         return None, None
+    wav, meta = aggregate_clips(clips)
     return meta, wav
 
 
 def clear_pending():
+    clear_pool("pending")
     for p in (PENDING_ENC, LEGACY_REF_ENC):
         try:
             os.remove(p)
@@ -1608,14 +1813,21 @@ def save_named(chat_id, name, lang_token=None):
                                   grade=meta.get("grade"), lang_code=lang_code,
                                   mode=meta.get("mode", "clean"),
                                   timing=meta.get("timing"))
+    # move the stacked clips into this voice's own pool (future /add appends here)
+    target_pool = pool_key_for(name, lang_code)
+    for clip in load_pending_pool(chat_id):
+        save_clip(target_pool, clip["wav"], clip["meta"])
     clear_pending()
-    update_setting(chat_id, await_name=None, last_voice=name)
+    update_setting(chat_id, await_name=None, collect=None, train_mode=None,
+                   last_voice=name)
     extra = ""
     if lang_code and lang_code != "en":
         extra = f" Also saved as the {LANG_CODES.get(lang_code, lang_code)} variant — " \
                 f"send {LANG_CODES.get(lang_code, lang_code)} text (or /lang {lang_code})."
+    n_clips = meta.get("_count", 1)
     send(chat_id, f"✅ Voice `/{name}` {'re-trained' if existed else 'saved'} "
-                  f"({meta.get('dur', '?')} s).{extra} Use /{name} <text> anytime. Preview:")
+                  f"({meta.get('dur', '?')} s composite from {n_clips} clip(s)).{extra} "
+                  f"Use /{name} <text> anytime — /add {name} stacks more clips later. Preview:")
     preview_voice(chat_id, name, wav, ref_text=meta.get("ref_text", ""),
                   voice_meta=dict(meta, lang=lang_code))
 
@@ -1623,19 +1835,158 @@ def save_named(chat_id, name, lang_token=None):
 ASK_MARKUP = {"inline_keyboard": [
     [{"text": "💾 Keep & name it", "callback_data": "vc_keep"},
      {"text": "💾 Save as voice", "callback_data": "vc_keep_auto"}],
-    [{"text": "🎙 Clone another voice", "callback_data": "vc_another"},
-     {"text": "🗑 Discard", "callback_data": "vc_discard"}],
+    [{"text": "🎙 Add another clip", "callback_data": "vc_another"},
+     {"text": "✅ Done stacking", "callback_data": "vc_done"}],
+    [{"text": "🗑 Discard stack", "callback_data": "vc_discard"}],
+]}
+STACK_MARKUP = {"inline_keyboard": [
+    [{"text": "✅ Done stacking — train voice", "callback_data": "vc_done"},
+     {"text": "🎙 Add another clip", "callback_data": "vc_another"}],
+    [{"text": "🗑 Discard these clips", "callback_data": "vc_discard"}],
 ]}
 
 
-def ask_what_next(chat_id, dur, cloned=False):
+def ask_what_next(chat_id, dur, cloned=False, count=1):
     sug = next_suggested_name(chat_id)
     update_setting(chat_id, suggest_name=sug)
     head = "🎙 Cloned!" if cloned else f"🎙 Voice received ({dur} s)."
-    send(chat_id, head + f"\n\nTap below to *keep* it (named `/{sug}` ready-made, "
-                        "or your own name), *clone another*, or just send text "
+    clips = f" · 🧩 {count} clips stacked" if count > 1 else ""
+    send(chat_id, head + clips + f"\n\nTap below to *keep* it (ready-made "
+                        f"`/{sug}`, or your own name), *add more clips* and "
+                        "stack them into a stronger voice, or just send text "
                         "now to use it once. /save <name> works too.",
          markup=ASK_MARKUP)
+
+
+def _active_collect(chat_id):
+    """Current stacking session, converting legacy retrain settings if present."""
+    st = chat_settings(chat_id)
+    coll = dict(st.get("collect") or {})
+    if not coll and st.get("retrain"):
+        coll = {"pool": pool_key_for(st["retrain"], st.get("retrain_lang")),
+                "name": st["retrain"], "lang": st.get("retrain_lang"),
+                "action": "retrain", "clip_ids": []}
+    return coll
+
+
+def finish_collection(chat_id):
+    """Train from the stacked pool: pending -> preview+ask, named -> save+preview."""
+    coll = _active_collect(chat_id)
+    pool = coll.get("pool") or "pending"
+    name = coll.get("name")
+    clips = (load_pending_pool(chat_id) if pool == "pending"
+             else load_pool(pool, chat_id))
+    if not clips:
+        update_setting(chat_id, collect=None)
+        send(chat_id, "🧩 No clips stacked yet — send a voice note first.")
+        return
+    wav, meta = aggregate_clips(clips)
+    if name:
+        lang_code = coll.get("lang") or meta.get("lang")
+        existed = store_trained_voice(chat_id, name, wav, meta.get("dur"),
+                                      ref_text=meta.get("ref_text", ""),
+                                      grade=meta.get("grade"), lang_code=lang_code,
+                                      mode=meta.get("mode", "clean"),
+                                      timing=meta.get("timing"))
+        update_setting(chat_id, collect=None, train_mode=None, retrain=None,
+                       retrain_lang=None, await_name=None, last_voice=name)
+        send(chat_id, f"✅ `/{name}` trained from 🧩 {len(clips)} clip(s) "
+                      f"({meta.get('dur', '?')} s composite)"
+                      + (" — re-trained." if existed else ".") + " Preview:")
+        preview_voice(chat_id, name, wav, ref_text=meta.get("ref_text", ""),
+                      voice_meta=meta)
+    else:
+        update_setting(chat_id, collect=None, train_mode=None)
+        send(chat_id, f"🧩 {len(clips)} clip(s) stacked → {meta.get('dur', '?')} s "
+                      "composite. Listen to the preview:")
+        try:
+            clone_speech(chat_id,
+                         "Hello! This is your cloned voice, learned from multiple clips.",
+                         wav, voice_name=None, ref_text=meta.get("ref_text", ""),
+                         record=False, voice_meta=meta)
+        except Exception as e:
+            log.warning("stack preview failed: %s", e)
+            send(chat_id, f"⚠️ Preview failed: {e}")
+        ask_what_next(chat_id, meta.get("dur", "?"), count=len(clips))
+
+
+def cmd_stack(chat_id, arg, add_only=False):
+    tokens = (arg or "").split()
+    name, lang = None, None
+    if tokens:
+        name = valid_name(tokens[0])
+        if not name:
+            send(chat_id, "Usage: /stack [voicename] [lang] — e.g. /stack rahul hi · "
+                          "just /stack stacks clips for a new voice.")
+            return
+        if len(tokens) > 1:
+            lang = parse_lang_token(tokens[1])
+            if not lang or lang == "auto":
+                send(chat_id, "❌ Unknown language — codes: hi te ta kn ml bn en…")
+                return
+    exists = bool(name) and any(e["name"] == name for e in voice_entries(chat_id))
+    if add_only and not exists:
+        send(chat_id, f"❌ No saved voice `/{name}` yet — use /stack {name} to start a new one.")
+        return
+    pool = pool_key_for(name, lang)
+    existing = load_pending_pool(chat_id) if pool == "pending" else load_pool(pool, chat_id)
+    action = "pending" if not name else ("add" if exists else "new")
+    update_setting(chat_id,
+                   collect={"pool": pool, "name": name, "lang": lang,
+                            "action": action,
+                            "clip_ids": [c["id"] for c in existing] if pool == "pending" else []},
+                   await_name=None, retrain=None, retrain_lang=None)
+    target = f"`/{name}`" if name else "a new voice"
+    already = f" ({len(existing)} clip(s) already stacked)" if existing else ""
+    verb = "added to" if action == "add" else "stacking for"
+    send(chat_id, f"🧩 *Stacking ON* — {verb} {target}{already}.\n"
+                  "Send voice notes / audio files one by one. Each gets graded. "
+                  "When done: /done (or the ✅ Done button). /cancelstack abandons this session.")
+
+
+def cmd_cancel_stack(chat_id):
+    coll = _active_collect(chat_id)
+    if not coll:
+        send(chat_id, "🧩 No stacking session active. /stack to start one.")
+        return
+    pool = coll.get("pool") or "pending"
+    if pool == "pending":
+        clear_pending()
+    else:
+        for cid in coll.get("clip_ids") or []:
+            delete_clip(pool, cid)
+    update_setting(chat_id, collect=None, train_mode=None, retrain=None,
+                   retrain_lang=None, await_name=None)
+    send(chat_id, "🧩 Stacking cancelled — session clips discarded. "
+                  "Previously saved voices are untouched.")
+
+
+def cmd_pool(chat_id, arg):
+    name = valid_name((arg or "").split()[0]) if (arg or "").split() else None
+    if not name:
+        send(chat_id, "Usage: /pool <voicename> — shows its stacked clips.")
+        return
+    entries = [e for e in voice_entries(chat_id) if e["name"] == name]
+    if not entries and not load_pool(name):
+        send(chat_id, f"📭 No stacked clips for `/{name}` yet. /stack {name} then send clips.")
+        return
+    lines = [f"🧩 *Clip pool for /{name}*", ""]
+    pools = [(name, None)] + [(pool_key_for(name, e["lang"]), e["lang"])
+                               for e in entries if e["lang"]]
+    seen = set()
+    for pool, lang in pools:
+        if pool in seen:
+            continue
+        seen.add(pool)
+        clips = load_pool(pool, chat_id)
+        if not clips:
+            continue
+        lines.append(f"Pool {pool} ({LANG_CODES.get(lang or '', lang or 'default')}): {len(clips)} clip(s)")
+        for i, c in enumerate(clips, 1):
+            m = c["meta"]
+            lines.append(f"  {i}. {m.get('dur', '?')}s · grade {m.get('grade', '?')} · "
+                         f"“{(m.get('ref_text') or '')[:60]}”")
+    send(chat_id, "\n".join(lines))
 
 
 def format_report(report):
@@ -1682,47 +2033,54 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
         log.exception("reference prep failed")
         send(chat_id, f"⚠️ Couldn't read that audio: {e}")
         return
-    update_setting(chat_id, expected_text=None, train_mode=None, last_report=report,
-                   suggest_name=next_suggested_name(chat_id))
+    # stacking session? explicit /stack|/add|/retrain > legacy retrain > pending pool
+    collect = dict(st.get("collect") or {})
+    if not collect and st.get("retrain"):
+        collect = {"pool": pool_key_for(st["retrain"], st.get("retrain_lang")),
+                   "name": st["retrain"], "lang": st.get("retrain_lang"),
+                   "action": "retrain", "clip_ids": []}
+    pool = collect.get("pool") or "pending"
+    cid = save_clip(pool, wav, {"chat": chat_id, "ts": time.time(), "dur": dur,
+                                "ref_text": report.get("transcript", ""),
+                                "grade": report.get("grade"),
+                                "lang": collect.get("lang")
+                                or dominant_lang_code(report.get("transcript", "")),
+                                "mode": report.get("mode", "clean"),
+                                "timing": report.get("timing")})
+    upd = {"expected_text": None, "last_report": report,
+           "suggest_name": next_suggested_name(chat_id),
+           "retrain": None, "retrain_lang": None}
+    if collect:
+        ids = list(collect.get("clip_ids") or [])
+        ids.append(cid)
+        collect["clip_ids"] = ids
+        upd["collect"] = collect   # train_mode persists for the whole session
+    else:
+        upd["train_mode"] = None
+    update_setting(chat_id, **upd)
     send(chat_id, format_report(report))
 
-    target = st.get("retrain")
-    if target:
-        lang_code = st.get("retrain_lang") or dominant_lang_code(report.get("transcript", ""))
-        rmeta = {"chat": chat_id, "dur": dur, "ref_text": report.get("transcript", ""),
-                 "grade": report.get("grade"), "lang": lang_code,
-                 "mode": report.get("mode", "clean"), "timing": report.get("timing")}
-        store_trained_voice(chat_id, target, wav, dur,
-                            ref_text=report.get("transcript", ""),
-                            grade=report.get("grade"), lang_code=lang_code,
-                            mode=report.get("mode", "clean"),
-                            timing=report.get("timing"))
-        update_setting(chat_id, retrain=None, retrain_lang=None, last_voice=target,
-                       await_name=None)
-        clear_pending()
-        lang_note = (f" ({LANG_CODES.get(lang_code, lang_code)} variant)"
-                     if lang_code and lang_code != "en" else "")
-        send(chat_id, f"✅ `/{target}` re-trained ({dur} s){lang_note}. Preview:")
+    clips_now = (load_pending_pool(chat_id) if pool == "pending"
+                 else load_pool(pool, chat_id))
+    count = len(clips_now)
+    if collect:
+        label = f"`/{collect['name']}`" if collect.get("name") else "the staged voice"
         if caption and caption.strip():
-            clone_speech(chat_id, caption.strip(), wav, voice_name=target,
-                         ref_text=report.get("transcript", ""), voice_meta=rmeta)
-        else:
-            preview_voice(chat_id, target, wav,
-                          ref_text=report.get("transcript", ""), voice_meta=rmeta)
+            agg_wav, agg_meta = aggregate_clips(clips_now)
+            send(chat_id, f"🎙 cloning with all {count} clip(s) so far…")
+            clone_speech(chat_id, caption.strip(), agg_wav,
+                         voice_name=collect.get("name"),
+                         ref_text=agg_meta.get("ref_text", ""), voice_meta=agg_meta)
+        send(chat_id, f"🧩 Clip {count} stacked for {label}. "
+                      "Send more clips, or tap Done / /done to train from all of them.",
+             markup=STACK_MARKUP)
         return
-
-    save_pending(wav, {"chat": chat_id, "ts": time.time(), "dur": dur,
-                       "ref_text": report.get("transcript", ""),
-                       "grade": report.get("grade"),
-                       "lang": dominant_lang_code(report.get("transcript", "")),
-                       "mode": report.get("mode", "clean"),
-                       "timing": report.get("timing")})
     if caption and caption.strip():
         send(chat_id, "🎙 cloning your caption…")
         do_clone(chat_id, caption)
-        ask_what_next(chat_id, dur, cloned=True)
+        ask_what_next(chat_id, dur, cloned=True, count=count)
     else:
-        ask_what_next(chat_id, dur)
+        ask_what_next(chat_id, dur, count=count)
 
 
 def handle_batch(msg, chat_id, caption="", source_msg=None):
@@ -1909,7 +2267,8 @@ def cmd_status(chat_id):
     lines = []
     if meta:
         left = int(PENDING_TTL_SECS - (time.time() - float(meta.get("ts", 0))))
-        lines.append(f"🎙 Staged voice: {meta.get('dur', '?')} s ({max(left, 0) // 3600}h left)"
+        lines.append(f"🎙 Staged voice: {meta.get('dur', '?')} s composite "
+                     f"from {meta.get('_count', 1)} clip(s) ({max(left, 0) // 3600}h left)"
                      + (f" · grade {meta['grade']}" if meta.get("grade") else ""))
     else:
         lines.append("🎙 Staged voice: none — send a voice note")
@@ -1932,11 +2291,13 @@ def cmd_transcript(chat_id, arg):
     if not text:
         send(chat_id, "Usage: /transcript <exact words spoken in the staged voice clip>")
         return
-    meta, wav = load_pending()
-    if wav is not None and meta.get("chat") == chat_id:
-        meta = dict(meta, ref_text=text)
-        save_pending(wav, meta)
-        send(chat_id, "📝 Transcript updated for the staged voice — future clones use it.")
+    clips = load_pending_pool(chat_id)
+    if clips:
+        latest = clips[-1]
+        save_clip("pending", latest["wav"],
+                  dict(latest["meta"], ref_text=text), cid=latest["id"])
+        send(chat_id, f"📝 Transcript updated for the latest staged clip "
+                      f"({len(clips)} stacked) — future clones use it.")
         return
     last = chat_settings(chat_id).get("last_voice")
     if last:
@@ -2101,10 +2462,13 @@ def cmd_mode(chat_id, arg):
                       f"({'natural pauses/pace kept' if tokens[0] == 'faithful' else 'clearest speech selected'}).")
         return
     if len(tokens) == 2 and tokens[1] in ("clean", "faithful") and valid_name(tokens[0]):
-        update_setting(chat_id, train_mode=tokens[1], retrain=valid_name(tokens[0]),
-                       retrain_lang=None, await_name=None)
-        send(chat_id, f"🎙 Send a new voice note now to re-train `/{tokens[0]}` in "
-                      f"*{tokens[1]}* mode.")
+        update_setting(chat_id, train_mode=tokens[1],
+                       collect={"pool": pool_key_for(valid_name(tokens[0])),
+                                "name": valid_name(tokens[0]), "lang": None,
+                                "action": "retrain", "clip_ids": []},
+                       retrain=None, retrain_lang=None, await_name=None)
+        send(chat_id, f"🧩 Stacking re-train for `/{tokens[0]}` in "
+                      f"*{tokens[1]}* mode: send voice note(s), then /done.")
         return
     if len(tokens) == 1 and valid_name(tokens[0]):
         entries = [e for e in voice_entries(chat_id) if e["name"] == tokens[0]]
@@ -2167,23 +2531,47 @@ def dispatch_callback(cb):
         return
     try:
         if data == "vc_keep":
-            _, wav = load_pending()
-            if wav is None:
-                send(chat_id, "⌛ That staged voice expired — send a new voice note.")
-                return
-            update_setting(chat_id, await_name=True)
-            send(chat_id, "✏️ Send the voice name now, just the name — e.g. `voice1` or `rahul`. "
-                          "You'll use it as /<name> <text>.")
+            coll = _active_collect(chat_id)
+            if coll.get("name"):
+                finish_collection(chat_id)
+            else:
+                _, wav = load_pending()
+                if wav is None:
+                    send(chat_id, "⌛ That staged voice expired — send a new voice note.")
+                    return
+                update_setting(chat_id, await_name=True)
+                send(chat_id, "✏️ Send the voice name now, just the name — e.g. `voice1` or `rahul`. "
+                              "You'll use it as /<name> <text>.")
         elif data == "vc_keep_auto":
-            name = chat_settings(chat_id).get("suggest_name") or next_suggested_name(chat_id)
-            save_named(chat_id, name)
+            coll = _active_collect(chat_id)
+            if coll.get("name"):
+                finish_collection(chat_id)
+            else:
+                name = chat_settings(chat_id).get("suggest_name") or next_suggested_name(chat_id)
+                save_named(chat_id, name)
         elif data == "vc_another":
-            clear_pending()
-            update_setting(chat_id, await_name=None)
-            send(chat_id, "🎙 Send a new voice note (or /script for a text to read).")
+            coll = _active_collect(chat_id)
+            if not coll:
+                clips = load_pending_pool(chat_id)
+                coll = {"pool": "pending", "name": None, "lang": None,
+                        "action": "pending",
+                        "clip_ids": [c["id"] for c in clips]}
+                update_setting(chat_id, collect=coll)
+            target = f"`/{coll['name']}`" if coll.get("name") else "the staged voice"
+            send(chat_id, f"🧩 Stacking for {target} — send another clip "
+                          "(voice note or audio file). Tap ✅ Done or /done when finished.")
+        elif data == "vc_done":
+            finish_collection(chat_id)
         elif data == "vc_discard":
-            clear_pending()
-            update_setting(chat_id, await_name=None)
+            coll = _active_collect(chat_id)
+            pool = coll.get("pool") or "pending"
+            if pool == "pending":
+                clear_pending()
+            else:
+                for cid in coll.get("clip_ids") or []:
+                    delete_clip(pool, cid)
+            update_setting(chat_id, collect=None, await_name=None, train_mode=None,
+                           retrain=None, retrain_lang=None)
             send(chat_id, "🗑 Discarded.")
         elif data.startswith("vc_script_"):
             send_script(chat_id, data[len("vc_script_"):])
@@ -2323,8 +2711,8 @@ def dispatch(msg):
                 if not nm:
                     send(chat_id, "Usage: /retrain <name> [lang] [faithful|clean] — then send the new voice note.")
                 else:
-                    kw = {"retrain": nm, "retrain_lang": None, "await_name": None}
-                    notes = []
+                    kw = {"await_name": None, "retrain": None, "retrain_lang": None}
+                    notes, lang_code = [], None
                     for tok in p[1:]:
                         low = tok.lower()
                         if low in ("faithful", "clean"):
@@ -2333,16 +2721,19 @@ def dispatch(msg):
                         else:
                             code = parse_lang_token(low)
                             if code and code != "auto":
-                                kw["retrain_lang"] = code
+                                lang_code = code
                                 notes.append(LANG_CODES.get(code, code) + " variant")
                             else:
                                 send(chat_id, f"❌ Unknown token `{tok}` — language codes "
                                                "hi|te|ta|en… or faithful|clean.")
                                 return
+                    kw["collect"] = {"pool": pool_key_for(nm, lang_code), "name": nm,
+                                     "lang": lang_code, "action": "retrain",
+                                     "clip_ids": []}
                     update_setting(chat_id, **kw)
                     extra = f" ({', '.join(notes)})" if notes else ""
-                    send(chat_id, f"🎙 Send a new voice note now to re-train `/{nm}`{extra} "
-                                  f"(replaces that recording). /script for a text to read.")
+                    send(chat_id, f"🧩 Stacking re-train for `/{nm}`{extra}: send one or "
+                                  f"more voice notes, then /done. /script for a text to read.")
             elif cmd == "/use":
                 p = arg.split(None, 1)
                 if len(p) < 2:
@@ -2441,6 +2832,16 @@ def dispatch(msg):
                 cmd_pronounce(chat_id, arg)
             elif cmd == "/mode":
                 cmd_mode(chat_id, arg)
+            elif cmd in ("/stack", "/collect"):
+                cmd_stack(chat_id, arg)
+            elif cmd == "/add":
+                cmd_stack(chat_id, arg, add_only=True)
+            elif cmd == "/done":
+                finish_collection(chat_id)
+            elif cmd == "/cancelstack":
+                cmd_cancel_stack(chat_id)
+            elif cmd == "/pool":
+                cmd_pool(chat_id, arg)
             elif cmd == "/to":
                 p = arg.split(None, 1)
                 code = parse_lang_token(p[0]) if p else None

@@ -24,6 +24,14 @@ carried over as far as the model allows.
 - 🧹 **Cleanup + best-speech selection**: silence trim → high-pass → gentle
   denoise → loudnorm, then the clearest ~25 s of speech is cloned.
   `/mode faithful` instead keeps your contiguous natural delivery & timing.
+- 🧩 **Multi-audio learning (`/stack`)** — send many clips; each is graded and
+  pooled (`state/clips/<pool>/`, sealed). Training aggregates the best speech
+  runs *across all clips* round-robin (no single recording dominates, noisy
+  runs rejected, duplicate transcripts de-duplicated) into one ~30 s composite
+  reference, with pace/pause timing averaged over every clip. `/add <name>`
+  stacks more clips onto a saved voice anytime and re-trains on `/done`;
+  `/pool <name>` lists pool clips; `/cancelstack` discards only the current
+  session's clips. Pools are per voice + per language.
 - 📝 **Whisper transcript** (faster-whisper `base`, CPU int8, model cached in
   Actions) sent as the reference text; fix it anytime with `/transcript …`.
 - ⏱ **Timing profile**: speaking pace (words/s) and pause % are measured from
@@ -150,6 +158,11 @@ STATE (must survive the 5-minute slices)
 - state/voices/<name>.enc and state/voices/<name>__<lang>.enc = named voices
   and per-language variants (meta: chat, ts, dur, ref_text, grade, lang,
   mode, timing). .gitignore must IGNORE *.tmp but NOT *.enc (ciphertext).
+- state/clips/<pool>/<id>.enc = one sealed clip per file; pools are "pending"
+  (staging stack, 24h) or "<name>" / "<name>__<lang>" for saved voices.
+  Training aggregates speech runs across a pool's clips (round-robin by clip,
+  ~30 s composite) — true weight fine-tuning is NOT possible on free CPU
+  runners / zero-shot models, aggregation is the intended method.
 - state/meta.enc = SealedBox(json settings per chat: speed, quality, style,
   lang, pronunciations, pronounce_voice, best, autofix, history,
   last_text/last_voice/last_clone, await_name, retrain(+lang), train_mode,
@@ -171,12 +184,20 @@ BOT BEHAVIOUR
   /pronounce <voice>.word=respelling /mode [clean|faithful|<voice>]
   /speed /style /quality /polish /autofix /sayas <style>: <text>
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
+  /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
   /history /redo <n> /repeat /batch (caption on .txt file)
 - Voice intake: voice note, audio file/document, or replying to one with text.
   File+caption clones the caption immediately. After staging, send inline
-  buttons: Keep & name it / Save as voiceN / Clone another / Discard.
-  Keep -> next plain message (single token) is the name. Auto-save uses the
-  next free voiceN. Saving plays a preview voice note.
+  buttons: Keep & name it / Save as voiceN / Add another clip / Done stacking
+  / Discard stack. Keep -> next plain message (single token) is the name.
+  Auto-save uses the next free voiceN. Saving plays a preview voice note.
+  STACKING (multi-audio learning): /stack [name] [lang] starts a session —
+  every following clip appends to that pool (pending pool for a new unnamed
+  voice, or the named voice's pool); /add <name> appends to a saved voice;
+  /done aggregates the pool (round-robin best speech runs across clips,
+  deduped transcripts, timing averaged) and trains/saves + preview;
+  /cancelstack discards only this session's clips; /pool <name> lists clips.
+  Plain staged text aggregation uses the pending pool composite.
 - Read-aloud scripts (ElevenLabs-style onboarding): stored expected_text per
   chat; the doctor report then includes transcript and match % =
   SequenceMatcher ratio of normalized words vs the script. Include a
@@ -255,7 +276,10 @@ TESTING (before deploying, all must pass)
 3. Mocked-dispatch journeys (mock send/send_voice/download/Space): script
    pick -> voice note -> report match % -> auto-save -> preview ->
    /<name> clone -> thumbs up/down -> /polish -> /history+/redo ->
-   /sayas style reaches Space payload -> /batch returns zip with N oggs.
+   /sayas style reaches Space payload -> /batch returns zip with N oggs ->
+   /stack 2 clips -> /done trains composite (pool count = 2, preview sent)
+   -> /add + 1 clip + /done retrains (pool = 3) -> /pool lists clips
+   -> /cancelstack after a clip leaves pool count unchanged.
 4. Language checks: Hindi/Telugu/Tamil/English sentences detect correctly;
    synthesize of mixed EN+HI text calls Space with English then Hindi labels.
 
