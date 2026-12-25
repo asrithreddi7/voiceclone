@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+state/ref.enc
+state/ref.enc.tmp
