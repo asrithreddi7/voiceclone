@@ -95,7 +95,7 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "samples", "practice", "voices", "library", "list", "save", "use",
             "delete", "remove", "rename", "retrain", "speed", "style",
             "quality", "repeat", "history", "redo", "batch", "lang",
-            "pronounce", "mode"}
+            "pronounce", "mode", "to", "autotranslate"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -130,6 +130,77 @@ _HINGLISH = {"hai", "hain", "kya", "mera", "meri", "mujhe", "tum", "aap",
              "kaise", "kidhar", "idhar", "udhar", "aaj", "kal", "ghar",
              "ka", "ki", "ke", "mein", "se", "ko", "na", "yaar", "bhai",
              "diya", "liya", "tha", "thi", "the", "tha", "kar", "ho", "hu"}
+
+# Roman Hindi -> Devanagari (common words). English loanwords (office,
+# meeting, phone...) deliberately absent: they stay Latin and the model
+# gives them Indian-English flavour inside a Hindi segment.
+_HINGLISH_DEVA = {
+    "main": "मैं", "mai": "मैं", "mujhe": "मुझे", "mujhko": "मुझको",
+    "mera": "मेरा", "meri": "मेरी", "mere": "मेरे", "hum": "हम",
+    "humein": "हमें", "hamein": "हमें", "hamara": "हमारा", "hamari": "हमारी",
+    "tum": "तुम", "tumhe": "तुम्हें", "tumhara": "तुम्हारा", "tumhari": "तुम्हारी",
+    "aap": "आप", "aapko": "आपको", "aapka": "आपका", "aapki": "आपकी",
+    "woh": "वह", "voh": "वह", "usko": "उसको", "use": "उसे", "isko": "इसको",
+    "ise": "इसे", "yeh": "यह", "yah": "यह", "ye": "यह",
+    "kya": "क्या", "kyun": "क्यों", "kyon": "क्यों", "kab": "कब",
+    "kahan": "कहाँ", "kidhar": "किधर", "kaun": "कौन", "kaunsa": "कौनसा",
+    "kitna": "कितना", "kitni": "कितनी", "kitne": "कितने", "kaisa": "कैसा",
+    "kaisi": "कैसी", "kaise": "कैसे",
+    "nahi": "नहीं", "na": "ना", "bilkul": "बिल्कुल", "bahut": "बहुत",
+    "thoda": "थोड़ा", "kuch": "कुछ", "sab": "सब", "sabhi": "सभी",
+    "koi": "कोई", "aur": "और", "ya": "या", "bhi": "भी", "toh": "तो",
+    "lekin": "लेकिन", "par": "पर", "kyunki": "क्योंकि", "isliye": "इसलिए",
+    "phir": "फिर", "ab": "अब", "abhi": "अभी", "aaj": "आज", "kal": "कल",
+    "parson": "परसों", "subah": "सुबह", "dopahar": "दोपहर", "shaam": "शाम",
+    "raat": "रात", "din": "दिन", "hafta": "हफ्ता", "hafte": "हफ्ते",
+    "mahina": "महीना", "saal": "साल", "ghante": "घंटे", "minute": "मिनट",
+    "baar": "बार", "baad": "बाद", "pehle": "पहले", "andar": "अंदर",
+    "bahar": "बाहर", "upar": "ऊपर", "neeche": "नीचे", "paas": "पास",
+    "saath": "साथ", "bina": "बिना", "liye": "लिए", "ka": "का", "ki": "की",
+    "ke": "के", "mein": "में", "se": "से", "ko": "को", "tak": "तक",
+    "yahan": "यहाँ", "wahan": "वहाँ", "yahin": "यहीं", "wahin": "वहीं",
+    "tab": "तब", "jab": "जब", "kabhi": "कभी", "hamesha": "हमेशा",
+    "aksar": "अक्सर", "roz": "रोज़",
+    "hai": "है", "hain": "हैं", "tha": "था", "thi": "थी", "hoga": "होगा",
+    "hogi": "होगी", "honge": "होंगे", "raha": "रहा", "rahi": "रही",
+    "rahe": "रहे", "kar": "कर", "karo": "करो", "kijiye": "कीजिए",
+    "kiya": "किया", "karke": "करके", "hua": "हुआ", "hui": "हुई",
+    "hue": "हुए", "ho": "हो", "hote": "होते", "hoti": "होती",
+    "hota": "होता", "hone": "होने", "hona": "होना", "chahiye": "चाहिए",
+    "sakta": "सकता", "sakti": "सकती", "sakte": "सकते", "gaya": "गया",
+    "gayi": "गई", "gaye": "गए", "ja": "जा", "jaa": "जा", "jao": "जाओ",
+    "aaya": "आया", "aayi": "आई", "aaye": "आए", "aa": "आ", "aao": "आओ",
+    "de": "दे", "diya": "दिया", "liya": "लिया", "lo": "लो", "le": "ले",
+    "dekho": "देखो", "dekha": "देखा", "dekhta": "देखता", "suno": "सुनो",
+    "suna": "सुना", "sunta": "सुनता", "bolo": "बोलो", "bola": "बोला",
+    "bolta": "बोलता", "bolti": "बोलती", "baitho": "बैठो", "khao": "खाओ",
+    "khata": "खाता", "peeyo": "पियो", "piyo": "पियो", "chal": "चल",
+    "chalo": "चलो", "chala": "चला", "chalti": "चलती", "jaata": "जाता",
+    "jaati": "जाती", "aata": "आता", "aati": "आती", "khelta": "खेलता",
+    "padhta": "पढ़ता", "likhta": "लिखता", "rakha": "राखा", "rakhi": "राखी",
+    "band": "बंद", "khula": "खुला", "toota": "टूटा", "mila": "मिला",
+    "mili": "मिली", "mile": "मिले", "banao": "बनाओ", "banaya": "बनाया",
+    "hoon": "हूँ", "hu": "हूँ",
+    "ghar": "घर", "log": "लोग", "aadmi": "आदमी", "aurat": "औरत",
+    "dost": "दोस्त", "bhai": "भाई", "behan": "बहन", "maa": "माँ",
+    "papa": "पापा", "baccha": "बच्चा", "bacche": "बच्चे", "paisa": "पैसा",
+    "paise": "पैसे", "kaam": "काम", "naukri": "नौकरी", "kitaab": "किताब",
+    "paani": "पानी", "pani": "पानी", "khana": "खाना", "khaana": "खाना",
+    "chai": "चाय", "awaaz": "आवाज़", "awaaj": "आवाज़",
+    "bharosa": "भरोसा", "zindagi": "ज़िंदगी", "mohabbat": "मोहब्बत",
+    "accha": "अच्छा", "achha": "अच्छा", "acha": "अच्छा", "bura": "बुरा",
+    "bada": "बड़ा", "badaa": "बड़ा", "chota": "छोटा", "chhota": "छोटा",
+    "naya": "नया", "purana": "पुराना", "puraana": "पुराना", "garam": "गरम",
+    "thanda": "ठंडा", "tez": "तेज़", "dheere": "धीरे", "jaldi": "जल्दी",
+    "khush": "खुश", "dukhi": "दुखी", "pareshan": "परेशान", "mast": "मस्त",
+    "sahi": "सही", "galat": "गलत", "mushkil": "मुश्किल", "asaan": "आसान",
+    "ek": "एक", "teen": "तीन", "chaar": "चार", "paanch": "पाँच",
+    "chhah": "छह", "cheh": "छह", "saat": "सात", "aath": "आठ", "nau": "नौ",
+    "dus": "दस", "gyarah": "ग्यारह", "baarah": "बारह", "bees": "बीस",
+    "tees": "तीस", "chaalis": "चालीस", "pachaas": "पचास", "sattar": "सत्तर",
+    "assi": "अस्सी", "nabbe": "नब्बे", "sau": "सौ", "hazaar": "हज़ार",
+    "lakh": "लाख", "crore": "करोड़",
+}
 _TANGLISH = {"enna", "eppa", "eppo", "romba", "nalla", "konjam", "inga",
              "anga", "ipdi", "apdi", "mudiyum", "theriyum", "illai",
              "irukka", "irukken", "saapten", "sapten", "ponga", "vaanga",
@@ -295,6 +366,10 @@ language: /retrain <name> hi, then send a Hindi clip — the bot picks the
 matching recording per message. /pronounce word=respelling teaches it YOUR
 way of saying a word. /mode faithful|/mode clean chooses natural-timing vs
 cleanest-speech training; your speaking pace is measured and matched.
+Roman Hinglish is converted to Devanagari before speaking (loanwords stay
+English). Translate-then-speak: /to hi <English text> · /autotranslate on
+(auto-translates to your /lang language). Punctuation rules are applied:
+dashes, colons, brackets and ellipses become natural pauses.
 
 *More:* /history + /redo <n> · /repeat · /batch (txt file → zip of voice
 notes) · /doctor (last recording grade) · /transcript <fixed text>
@@ -708,8 +783,34 @@ def concat_wavs(parts):
     return buf.getvalue()
 
 
+_PROTECT_RE = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|approx|dept|govt|Inc|Ltd)\."
+    r"|(?:[A-Z]\.\s*){1,3}|\d+\.\d+")
+
+
+def _ends_with_placeholder(s):
+    t = s.rstrip()
+    if not t.endswith(chr(2)):
+        return False
+    i = t.rfind(chr(1))
+    return i >= 0 and t[i + 1:-1].isdigit()
+
+
 def split_chunks(text, max_len=CHUNK_MAX):
-    sentences = re.findall(r"[^.!?]+(?:[.!?]+[\"')\]]*|$)", text.strip())
+    saved = []
+
+    def _keep(m):
+        saved.append(m.group(0))
+        return f"\x01{len(saved) - 1}\x02"
+
+    protected = _PROTECT_RE.sub(_keep, text.strip())
+
+    def _restore(s):
+        for i, orig in enumerate(saved):
+            s = s.replace(f"\x01{i}\x02", orig)
+        return s
+
+    sentences = re.findall(r"[^.!?।…]+(?:[.!?।…]+[\"')\]]*|$)", protected)
     if not sentences:
         sentences = [text.strip()]
     chunks, cur = [], ""
@@ -718,6 +819,12 @@ def split_chunks(text, max_len=CHUNK_MAX):
         while len(s) > max_len:
             cut = s.rfind(" ", 0, max_len)
             cut = cut if cut > max_len // 2 else max_len
+            # never end a chunk right after an abbreviation/initials
+            while cut > 0 and _ends_with_placeholder(s[:cut]):
+                prev = s.rfind(" ", 0, cut - 1)
+                if prev <= 0:
+                    break
+                cut = prev
             piece, s = s[:cut].strip(), s[cut:].strip()
             if cur:
                 chunks.append(cur)
@@ -732,7 +839,7 @@ def split_chunks(text, max_len=CHUNK_MAX):
             cur = (cur + " " + s).strip()
     if cur:
         chunks.append(cur)
-    return [c for c in chunks if c]
+    return [_restore(c) for c in chunks if c.strip()]
 
 
 # ---------------------------------------------------------------- say-it-right
@@ -828,6 +935,30 @@ def _apply_pronunciations(t, pronunciations):
     return t
 
 
+def _tidy_punctuation(t):
+    """Punctuation -> natural spoken pauses. Abbreviations/initials/decimals
+    are protected so their dots survive; dashes/colons/semicolons/brackets
+    become comma pauses; quotes are dropped (text inside is still spoken)."""
+    saved = []
+
+    def _keep(m):
+        saved.append(m.group(0))
+        return f"\x01{len(saved) - 1}\x02"
+
+    t = _PROTECT_RE.sub(_keep, t)
+    t = t.replace("...", ", ").replace("…", ", ")
+    t = re.sub(r"\s*[—–]\s*", ", ", t)            # em/en dash -> pause
+    t = re.sub(r"(\d)\s*-\s*(\d)", r"\1 to \2", t)  # numeric range (light-normalize path)
+    t = re.sub(r"[:;](?=\s)", ", ", t)            # colon/semicolon -> pause
+    t = re.sub(r"[\(\)\[\]\{\}]", ", ", t)        # brackets -> pause
+    t = re.sub(r"[“”«»\"]", "", t)                 # double quotes dropped
+    t = re.sub(r",\s*,+", ", ", t)
+    t = re.sub(r",\s+([,.!?।])", r"\1", t)
+    for i, orig in enumerate(saved):
+        t = t.replace(f"\x01{i}\x02", orig)
+    return t
+
+
 def normalize_text(text, pronunciations=None):
     """Rewrite text the way it should be *spoken* (numbers, dates, money…)."""
     t = (text or "").strip()
@@ -835,6 +966,8 @@ def normalize_text(text, pronunciations=None):
     t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
                lambda m: m.group(0).replace("_", " ").replace("-", " ")
                .replace("@", " at ").replace(".", " dot "), t)
+    t = re.sub(r"(-?\d[\d,]*(?:\.\d+)?)\s+[-–—]\s+(-?\d[\d,]*(?:\.\d+)?)",
+               lambda m: _amount_words(m.group(1)) + " to " + _amount_words(m.group(2)), t)
     t = re.sub(r"(₹|Rs\.?|INR|\$|USD)\s*(-?\d[\d,]*(?:\.\d+)?)",
                lambda m: ("rupees " if m.group(1).lower().startswith(("₹", "rs", "inr"))
                           else "dollars ") + _amount_words(m.group(2)),
@@ -875,9 +1008,36 @@ def normalize_text(text, pronunciations=None):
     t = re.sub(r"([!?])\1+", r"\1", t)
     t = _EMOJI_RE.sub(" ", t)
     t = _apply_pronunciations(t, pronunciations)
+    t = _tidy_punctuation(t)
     t = re.sub(r"\s+", " ", t)
     t = re.sub(r"\s+([,.!?])", r"\1", t)
     return t.strip()
+
+
+def _latin_dominant(text):
+    counts, specific = _script_counts(text)
+    native = counts["devanagari"] + counts["arabic"] + sum(specific.values())
+    return counts["latin"] > max(3, native)
+
+
+def _digits_to_words(text):
+    return re.sub(r"-?\d[\d,]*(?:\.\d+)?", lambda m: _amount_words(m.group(0)), text)
+
+
+def hinglish_to_devanagari(text):
+    """Roman Hindi words -> Devanagari; English loanwords stay Latin.
+
+    Roman Hinglish is phonetically ambiguous for TTS ('kal subah' guessed as
+    English words). Native script is what multilingual models pronounce
+    reliably, while retained Latin loanwords keep their natural flavour.
+    """
+    t = _digits_to_words(text or "")
+
+    def _rep(m):
+        w = m.group(0)
+        return _HINGLISH_DEVA.get(w.lower(), w)
+
+    return re.sub(r"[A-Za-z']+", _rep, t)
 
 
 def light_normalize(text, pronunciations=None):
@@ -887,6 +1047,7 @@ def light_normalize(text, pronunciations=None):
     t = re.sub(r"([!?])\1+", r"\1", t)
     t = _EMOJI_RE.sub(" ", t)
     t = _apply_pronunciations(t, pronunciations)
+    t = _tidy_punctuation(t)
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\s+([,.!?।])", r"\1", t)
     return t.strip()
@@ -1186,6 +1347,21 @@ def polish_text(text):
     return reply.strip().strip('"').strip() or text
 
 
+def translate_text(text, target_code):
+    """Translate text into the target language (free AI). Names/numbers kept."""
+    label = LANG_CODES.get(target_code, target_code)
+    reply = ai_call([
+        {"role": "system", "content":
+         f"Translate the user's text into {label}. Preserve all names, numbers, "
+         "tone and meaning. Use the native script of the target language where "
+         "it has one (Hindi=Devanagari, Telugu=Telugu script, Tamil=Tamil "
+         "script). English loanwords commonly used in the target language may "
+         "stay in English words. Reply with ONLY the translation: no quotes, "
+         "no explanation, no markdown."},
+        {"role": "user", "content": text}], max_tokens=800)
+    return reply.strip().strip('"').strip() or text
+
+
 # ---------------------------------------------------------------- clone core
 def effective_params(chat_id, voice_name=None, voice_meta=None):
     st = chat_settings(chat_id)
@@ -1237,8 +1413,14 @@ def synthesize(text, wav, ref_text="", params=None, pronunciations=None):
     fd = space_upload(wav)
     outs = []
     for label, seg in segments:
-        body = (normalize_text(seg, pronunciations) if label == "English"
-                else light_normalize(seg, pronunciations))
+        if label == "English":
+            body = normalize_text(seg, pronunciations)
+        elif label == "Hindi" and _latin_dominant(seg):
+            body = light_normalize(hinglish_to_devanagari(seg), pronunciations)
+        elif label in ("Tamil", "Telugu") and _latin_dominant(seg):
+            body = light_normalize(_digits_to_words(seg), pronunciations)
+        else:
+            body = light_normalize(seg, pronunciations)
         for chunk in split_chunks(body):
             outs.append(space_clone(
                 chunk, fd, speed=params.get("speed", 1.0),
@@ -1272,7 +1454,7 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
     if params_override:
         params.update(params_override)
     if "gap" not in params:
-        pause_pct = float((voice_meta or {}).get("timing", {}).get("pause_pct", 20) or 20)
+        pause_pct = float(((voice_meta or {}).get("timing") or {}).get("pause_pct", 20) or 20)
         params["gap"] = 0.28 if pause_pct >= 35 else 0.10 if pause_pct <= 12 else 0.18
     out = synthesize(text, wav, ref_text=ref_text, params=params,
                      pronunciations=effective_pronunciations(chat_id, voice_name))
@@ -1340,7 +1522,7 @@ def resolve_voice(chat_id, voice_name=None, text=""):
 
 
 def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=False,
-             lang_override=None):
+             lang_override=None, translate_to=None):
     text = (text or "").strip()
     if not text:
         send(chat_id, "Send the *text* you want spoken.")
@@ -1349,7 +1531,27 @@ def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=F
         send(chat_id, f"❌ That's {len(text)} characters — keep it under {TEXT_MAX}.")
         return
     st = chat_settings(chat_id)
-    if st.get("autofix") and not skip_autofix:
+    translated = False
+    target = None
+    if translate_to and translate_to != "auto":
+        target = translate_to
+    elif st.get("autotranslate") and st.get("lang") and st["lang"] != "auto":
+        dom = dominant_lang_code(text)
+        if dom and dom != st["lang"]:
+            target = st["lang"]
+    if target:
+        try:
+            rendered = translate_text(text, target)
+            if rendered and rendered != text:
+                text = rendered
+                translated = True
+                lang_override = target
+                send(chat_id, f"🌍 Translated to {LANG_CODES.get(target, target)}:\n"
+                              f"{text[:600]}")
+        except Exception as e:
+            log.warning("translate failed: %s", e)
+            send(chat_id, f"⚠️ Translation failed ({e}) — speaking your original text.")
+    if st.get("autofix") and not skip_autofix and not translated:
         try:
             polished = polish_text(text)
             if polished and polished != text:
@@ -1554,7 +1756,7 @@ def handle_batch(msg, chat_id, caption="", source_msg=None):
                   "You'll get one zip file.")
     params = effective_params(chat_id, label, meta)
     if "gap" not in params:
-        pause_pct = float((meta or {}).get("timing", {}).get("pause_pct", 20) or 20)
+        pause_pct = float(((meta or {}).get("timing") or {}).get("pause_pct", 20) or 20)
         params["gap"] = 0.28 if pause_pct >= 35 else 0.10 if pause_pct <= 12 else 0.18
     prons = effective_pronunciations(chat_id, label)
     with tempfile.TemporaryDirectory() as td:
@@ -1720,7 +1922,8 @@ def cmd_status(chat_id):
     lines.append(f"⚙️ speed {st.get('speed', 1.0)}x · quality {st.get('quality', 'balanced')}"
                  + (f" · lang {LANG_CODES.get(st.get('lang') or '', st.get('lang'))}" if st.get("lang") else " · lang auto")
                  + (f" · style “{st['style']}”" if st.get("style") else "")
-                 + (f" · autofix {'on' if st.get('autofix') else 'off'}"))
+                 + (f" · autofix {'on' if st.get('autofix') else 'off'}")
+                 + (" · 🌍 autotranslate ON" if st.get("autotranslate") else ""))
     send(chat_id, "\n".join(lines))
 
 
@@ -1781,6 +1984,37 @@ def cmd_lang(chat_id, arg):
         update_setting(chat_id, lang=code)
         send(chat_id, f"🌍 Language locked to {LANG_CODES[code]} for your clones "
                       "(/lang auto to release).")
+
+
+def cmd_autotranslate(chat_id, arg):
+    a = (arg or "").strip()
+    st = chat_settings(chat_id)
+    if not a:
+        cur = LANG_CODES.get(st.get("lang") or "", st.get("lang")) if st.get("lang") else "not set"
+        send(chat_id, f"🌍 Autotranslate: {'ON' if st.get('autotranslate') else 'OFF'} "
+                      f"(target: {cur})\n/autotranslate on|off — needs /lang <code> first, "
+                      "or /autotranslate hi to set both. One-off: /to hi <text>")
+        return
+    code = parse_lang_token(a)
+    if code and code not in ("auto", "on", "off"):
+        update_setting(chat_id, lang=code, autotranslate=True)
+        send(chat_id, f"🌍 Autotranslate ON — texts in other languages are translated to "
+                      f"{LANG_CODES.get(code, code)} before speaking. /autotranslate off stops it.")
+        return
+    if a.lower() == "on":
+        if not st.get("lang"):
+            send(chat_id, "🌍 Set the target first: /lang hi (then /autotranslate on), "
+                          "or just /autotranslate hi.")
+            return
+        update_setting(chat_id, autotranslate=True)
+        send(chat_id, f"🌍 Autotranslate ON → {LANG_CODES.get(st['lang'], st['lang'])}.")
+        return
+    if a.lower() == "off":
+        update_setting(chat_id, autotranslate=False)
+        send(chat_id, "🌍 Autotranslate OFF — texts are spoken as written. "
+                      "(Your /lang lock, if set, still applies — /lang auto releases it.)")
+        return
+    send(chat_id, "Usage: /autotranslate on|off|<langcode> — e.g. /autotranslate hi")
 
 
 def cmd_pronounce(chat_id, arg):
@@ -2207,6 +2441,16 @@ def dispatch(msg):
                 cmd_pronounce(chat_id, arg)
             elif cmd == "/mode":
                 cmd_mode(chat_id, arg)
+            elif cmd == "/to":
+                p = arg.split(None, 1)
+                code = parse_lang_token(p[0]) if p else None
+                if len(p) < 2 or not code or code == "auto":
+                    send(chat_id, "Usage: /to <lang> <text> — e.g. /to hi Hello, how are you? "
+                                  "(translates to Hindi, then clones it in Hindi)")
+                else:
+                    do_clone(chat_id, p[1], translate_to=code)
+            elif cmd == "/autotranslate":
+                cmd_autotranslate(chat_id, arg)
             elif valid_name(name):
                 # /<voicename> <text>
                 if not arg:

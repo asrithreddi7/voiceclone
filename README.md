@@ -45,6 +45,15 @@ carried over as far as the model allows.
   per-voice `/pronounce voice1.router=roo-ter` — your accent, your words.
 - 🔢 **Say-it-right text fixes** (English): numbers with Indian/Western
   commas, dates, times, %, ₹/$, ordinals, abbreviations, e.g./etc.
+- 🔀 **Translation mode:** `/to hi <English text>` translates (free AI) then
+  clones in that language; `/autotranslate hi` auto-translates every message
+  into your `/lang` language before speaking. Translation shown before cloning.
+- 🇮🇳 **Hinglish handling:** Roman Hindi words are transliterated to
+  Devanagari before synthesis (English loanwords stay Latin) — Roman Hindi
+  alone garbles ("kal subah" → "call super"); native script speaks cleanly.
+- ✍️ **Punctuation rules:** dashes, colons, semicolons, brackets, ellipses →
+  natural pauses; ranges ("5-10") → "five to ten"; abbreviations and initials
+  never split sentences/chunks mid-abbreviation ("Dr." stays with its name).
 - 🎛️ `/style` direction (whispering/excited/…), `/sayas <style>: <text>`,
   `/quality low|balanced|high`, `/speed 0.7–1.3` (per voice pace by default).
 - 🤖 `/polish` AI-rewrites text speakable then clones; `/autofix on` does it
@@ -161,7 +170,8 @@ BOT BEHAVIOUR
   /transcript <text> /lang <code|auto> /pronounce word=respelling
   /pronounce <voice>.word=respelling /mode [clean|faithful|<voice>]
   /speed /style /quality /polish /autofix /sayas <style>: <text>
-  /clone <text> /history /redo <n> /repeat /batch (caption on .txt file)
+  /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
+  /history /redo <n> /repeat /batch (caption on .txt file)
 - Voice intake: voice note, audio file/document, or replying to one with text.
   File+caption clones the caption immediately. After staging, send inline
   buttons: Keep & name it / Save as voiceN / Clone another / Discard.
@@ -181,6 +191,20 @@ BOT BEHAVIOUR
   Space accepts 647 labels; use a code->label map for common ones.
   Synthesize per-language segments and concatenate with a pause gap
   (0.10-0.28 s by the voice's measured pause %).
+  Roman Hindi (Hinglish) segments: transliterate known Hindi words to
+  Devanagari (built-in ~250-word map; English loanwords stay Latin) and
+  convert digits to English number words first — Roman Hindi alone is
+  mispronounced by TTS ("kal subah" -> "call super"), native script is not.
+  Translation: /to <lang> <text> translates via the free AI (native script
+  out, names/numbers preserved, shown to user) then clones the translation;
+  with /autotranslate on and /lang <code> set, any text detected in another
+  language is translated to the locked language first. /lang lock otherwise
+  only routes (does not translate).
+- Punctuation/prosody rules (all languages): protect abbreviations, initials
+  and decimals with placeholders; em/en dashes, colons, semicolons, brackets
+  and ellipses become comma pauses; quotes stripped; numeric ranges
+  "5 - 10" spoken "five to ten"; sentence/chunk splitting must never end a
+  chunk right after an abbreviation placeholder.
 - Text normalization (English segments): expand numbers incl. Indian comma
   grouping to words (_num_words with thousand/million/billion), decimals
   digit-by-digit spoken, years 2026 -> "twenty twenty six" (1900s ->
