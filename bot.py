@@ -131,8 +131,11 @@ _HINGLISH = {"hai", "hain", "kya", "mera", "meri", "mujhe", "tum", "aap",
              "nahi", "aur", "bhi", "raha", "rahi", "hoga", "hogi", "wala",
              "wali", "bahut", "accha", "theek", "abhi", "kab", "kyun",
              "kaise", "kidhar", "idhar", "udhar", "aaj", "kal", "ghar",
-             "ka", "ki", "ke", "mein", "se", "ko", "na", "yaar", "bhai",
-             "diya", "liya", "tha", "thi", "the", "tha", "kar", "ho", "hu"}
+             "ka", "ki", "ke", "mein", "main", "se", "ko", "na", "yaar", "bhai",
+             "diya", "liya", "tha", "thi", "the", "tha", "kar", "ho", "hu",
+             "namaste", "namaskar", "subah", "suba", "shaam", "sham",
+             "awaaz", "awaz", "avaaz", "yeh", "yah", "hoon", "karna",
+             "karke", "chahiye"}
 
 # Roman Hindi -> Devanagari (common words). English loanwords (office,
 # meeting, phone...) deliberately absent: they stay Latin and the model
@@ -245,9 +248,25 @@ def _script_counts(text):
 
 
 def _roman_indic_code(text):
-    tokens = set(re.findall(r"[a-z']+", text.lower()))
-    hits = {"hi": len(tokens & _HINGLISH), "ta": len(tokens & _TANGLISH),
-            "te": len(tokens & _TELUGLISH)}
+    """Marker-word language guess for Roman Indic text.
+
+    Whisper garbles code-switched speech ('Yehmeri', 'Awazhai', 'Suba'), so
+    merged/near-miss tokens also count: a long token containing a marker
+    ('yehmeri' contains 'meri') counts as a hit for that marker.
+    """
+    tokens = set(re.findall(r"[a-z']+", (text or "").lower()))
+    hits = {}
+    for code, markers in (("hi", _HINGLISH), ("ta", _TANGLISH), ("te", _TELUGLISH)):
+        matched = set()
+        for tok in tokens:
+            if tok in markers:
+                matched.add(tok)
+            elif len(tok) >= 6:
+                for mk in markers:
+                    if len(mk) >= 4 and mk in tok:
+                        matched.add(mk)
+                        break
+        hits[code] = len(matched)
     best = max(hits, key=hits.get)
     return best if hits[best] >= 2 else None
 
@@ -353,6 +372,8 @@ Send a voice note or audio file (up to 60 s). You get a recording
 grade 🩺 + transcript 📝 back. Tips:
 • `/script` — read-aloud texts (short · full · consent · Hindi ·
   Hinglish · random). Record yourself reading one; bot scores your match %
+• Language is auto-detected from your recording (Whisper + script check) —
+  if it guesses wrong, set `/lang hi|te|ta|en` before sending the clip
 • `/stack` — send MANY clips one by one, then `/done`: it learns from
   the best speech across *all* clips (stronger than one recording)
 • `/mode faithful` — keep natural timing · `/mode clean` — clearest speech
@@ -780,46 +801,83 @@ _WHISPER = {"model": None}
 _WHISPER_LOCK = threading.Lock()
 
 
-def transcribe_audio(wav_bytes):
-    """faster-whisper 'base' on CPU int8. Failure -> '' (clone still works).
+# Native-script primer sentences used as Whisper initial_prompt on forced
+# re-runs: steers output into the target script (e.g. Devanagari for Hinglish).
+_WHISPER_PROMPTS = {
+    "hi": "नमस्ते, यह मेरी आवाज़ है। आज सुबह बाज़ार में बहुत भीड़ थी।",
+    "mr": "नमस्कार, हा माझा आवाज आहे. आज सकाळी बाजारात खूप गर्दी होती.",
+    "te": "నమస్కారం, ఇది నా వాయిస్. ఈ రోజు ఉదయం బజారులో చాలా జనం ఉన్నారు.",
+    "ta": "வணக்கம், இது எனது குரல். இன்று காலை சந்தையில் நிறைய கூட்டம் இருந்தது.",
+    "kn": "ನಮಸ್ಕಾರ, ಇದು ನನ್ನ ಧ್ವನಿ. ಇಂದು ಬೆಳಿಗ್ಗೆ ಮಾರುಕಟ್ಟೆಯಲ್ಲಿ ಬಹಳ ಜನರಿದ್ದರು.",
+    "ml": "നമസ്കാരം, ഇത് എന്റെ ശബ്ദമാണ്. ഇന്ന് രാവിലെ ചന്തയിൽ നല്ല തിരക്കുണ്ടായിരുന്നു.",
+    "bn": "নমস্কার, এটি আমার কণ্ঠস্বর। আজ সকালে বাজারে ভীষণ ভিড় ছিল।",
+    "gu": "નમસ્તે, આ મારો અવાજ છે. આજે સવારે બજારમાં ખૂબ ભીડ હતી.",
+    "pa": "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ, ਇਹ ਮੇਰੀ ਆਵਾਜ਼ ਹੈ। ਅੱਜ ਸਵੇਰੇ ਬਾਜ਼ਾਰ ਵਿੱਚ ਬਹੁਤ ਭੀੜ ਸੀ।",
+    "ur": "السلام علیکم، یہ میری آواز ہے۔ آج صبح بازار میں بہت رش تھا۔",
+}
+
+
+def _whisper_model():
+    with _WHISPER_LOCK:
+        if _WHISPER["model"] is None:
+            from faster_whisper import WhisperModel
+            _WHISPER["model"] = WhisperModel("base", device="cpu", compute_type="int8")
+        return _WHISPER["model"]
+
+
+def transcribe_audio_full(wav_bytes, hint_code=None, force_code=None):
+    """One Whisper pass -> {text, language, probability}.
 
     Feeds the model a decoded 16 kHz float waveform (stdlib wave + numpy)
     instead of a file path, avoiding faster-whisper's PyAV decode path,
-    which breaks across PyAV versions (metadata_errors kwarg removed).
+    which breaks across PyAV versions. A forced/hinted language that the
+    model rejects falls back to auto detection. Failure -> empties.
     """
+    empty = {"text": "", "language": None, "probability": None}
     try:
         import numpy as np
         samples, params = _samples(wav_bytes)
         if samples is None or not len(samples):
-            return ""
+            return empty
         arr = np.asarray(samples, dtype=np.float32) / 32768.0
         sr = params.framerate
         if sr != 16000:
             n_out = max(1, int(len(arr) * 16000 / sr))
             arr = np.interp(np.linspace(0, len(arr) - 1, n_out),
                             np.arange(len(arr)), arr).astype(np.float32)
-        with _WHISPER_LOCK:
-            if _WHISPER["model"] is None:
-                from faster_whisper import WhisperModel
-                _WHISPER["model"] = WhisperModel("base", device="cpu", compute_type="int8")
-            model = _WHISPER["model"]
-        segs, _info = model.transcribe(arr, beam_size=1, vad_filter=True)
-        return " ".join(s.text.strip() for s in segs).strip()
+        model = _whisper_model()
+        lang = force_code or (hint_code if hint_code in LANG_CODES else None)
+        try:
+            segs, info = model.transcribe(
+                arr, beam_size=1, vad_filter=True, language=lang,
+                initial_prompt=_WHISPER_PROMPTS.get(lang or ""))
+        except Exception:
+            if lang is None:
+                raise
+            segs, info = model.transcribe(arr, beam_size=1, vad_filter=True)
+        prob = getattr(info, "language_probability", None)
+        return {"text": " ".join(s.text.strip() for s in segs).strip(),
+                "language": getattr(info, "language", None),
+                "probability": round(prob, 3) if prob is not None else None}
     except Exception as e:
         log.warning("transcription unavailable: %s", e)
-        return ""
+        return empty
+
+
+def transcribe_audio(wav_bytes, hint_code=None):
+    return transcribe_audio_full(wav_bytes, hint_code=hint_code)["text"]
 
 
 def _script_match(expected, heard):
     def words(t):
-        return re.findall(r"[a-z0-9']+", (t or "").lower())
+        return re.findall(r"[^\W_]+", (t or "").lower(), flags=re.UNICODE)
     a, b = words(expected), words(heard)
     if not a or not b:
         return None
     return round(SequenceMatcher(None, a, b).ratio() * 100)
 
 
-def prep_reference(raw, expected_text=None, mode="clean"):
+def prep_reference(raw, expected_text=None, mode="clean", hint_lang_code=None):
     """Any audio -> (clone-ready wav, duration_s, doctor_report).
 
     Pipeline: silence-trim -> analyze (doctor) -> clean -> best-speech
@@ -864,7 +922,48 @@ def prep_reference(raw, expected_text=None, mode="clean"):
         if dur < 0.5:
             raise RuntimeError("that audio has no speech in it (too short)")
 
-        transcript = transcribe_audio(selected)
+        # --- two-pass language ID: auto-detect, then forced re-run when the
+        #     transcript script / hint disagrees or Whisper confidence is low.
+        #     (Whisper often calls Roman Hinglish "English" with high confidence;
+        #      the marker check catches that, /lang hint overrides everything.)
+        # A bot-issued native-script script tells us the expected language
+        hint_from_expected = False
+        if not hint_lang_code and expected_text and not _latin_dominant(expected_text):
+            hint_lang_code = dominant_lang_code(expected_text)
+            hint_from_expected = True
+        res = transcribe_audio_full(selected, hint_code=hint_lang_code)
+        transcript = res["text"]
+        w_lang, w_prob = res.get("language"), res.get("probability")
+        script_code = dominant_lang_code(transcript) if transcript else None
+        candidate = None
+        if hint_lang_code and hint_lang_code != "en":
+            if w_lang != hint_lang_code and (w_prob is None or w_prob < 0.9
+                                             or script_code != hint_lang_code
+                                             or (hint_from_expected and _latin_dominant(transcript))):
+                candidate = hint_lang_code
+        elif transcript:
+            if script_code and w_lang and script_code != w_lang:
+                candidate = script_code
+            elif w_prob is not None and w_prob < 0.75 and script_code and script_code != "en":
+                candidate = script_code
+        if candidate and candidate != w_lang:
+            res2 = transcribe_audio_full(selected, force_code=candidate)
+            # accept the forced transcript only if it didn't truncate badly;
+            # otherwise keep the fuller auto text (language tag still comes
+            # from the script/hint evidence below)
+            if res2["text"] and len(res2["text"]) >= 0.6 * len(transcript):
+                transcript = res2["text"]
+                w_lang, w_prob = res2.get("language"), res2.get("probability")
+                script_code = dominant_lang_code(transcript)
+        if hint_lang_code and hint_lang_code != "auto":
+            lang_code = hint_lang_code
+        elif script_code and script_code != "en":
+            lang_code = script_code
+        elif w_lang in LANG_CODES and (w_prob is None or w_prob >= 0.6):
+            lang_code = w_lang
+        else:
+            lang_code = script_code
+
         words = len(transcript.split()) if transcript else 0
         speech_secs = metrics.get("speech_secs") or dur or 1.0
         wps = round(words / max(speech_secs, 0.1), 2) if words else 0.0
@@ -875,7 +974,10 @@ def prep_reference(raw, expected_text=None, mode="clean"):
                   "transcript": transcript,
                   "match": _script_match(expected_text, transcript) if expected_text else None,
                   "dur": round(dur, 1), "mode": mode, "timing": timing,
-                  "detected_lang": detect_language(transcript) if transcript else None}
+                  "lang_code": lang_code,
+                  "whisper_lang": w_lang, "whisper_prob": w_prob,
+                  "detected_lang": (LANG_CODES.get(lang_code)
+                                    or (detect_language(transcript) if transcript else None))}
         return selected, round(dur, 1), report
 
 
@@ -2006,7 +2108,15 @@ def format_report(report):
                      f"— clones of this voice will match it")
     if report.get("mode") == "faithful":
         lines.append("🎛 Mode: faithful (natural timing kept)")
-    if report.get("detected_lang") and report["detected_lang"] not in ("English", "Auto"):
+    if report.get("lang_code"):
+        label = LANG_CODES.get(report["lang_code"], report["lang_code"])
+        conf = ""
+        if report.get("whisper_lang") == report["lang_code"] and report.get("whisper_prob") is not None:
+            conf = f" (Whisper {round(report['whisper_prob'] * 100)}%)"
+        lines.append(f"🌍 Language: {label}{conf}")
+        if report.get("whisper_prob") is not None and report["whisper_prob"] < 0.75:
+            lines.append("• Not fully sure — if wrong, set /lang <code> before re-sending the clip.")
+    elif report.get("detected_lang") and report["detected_lang"] not in ("English", "Auto"):
         lines.append(f"🌍 Heard language: {report['detected_lang']}")
     if report.get("transcript"):
         lines.append(f"📝 Heard: “{report['transcript'][:300]}”")
@@ -2025,10 +2135,15 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
         return
     send(chat_id, "⏳ reading voice… (grading + transcribing)")
     st = chat_settings(chat_id)
+    _coll0 = st.get("collect") or {}
+    hint_lang = (_coll0.get("lang") or st.get("retrain_lang") or st.get("lang"))
+    if hint_lang == "auto":
+        hint_lang = None
     try:
         wav, dur, report = prep_reference(download_tg(att["file_id"]),
                                           expected_text=st.get("expected_text"),
-                                          mode=st.get("train_mode") or "clean")
+                                          mode=st.get("train_mode") or "clean",
+                                          hint_lang_code=hint_lang)
     except Exception as e:
         log.exception("reference prep failed")
         send(chat_id, f"⚠️ Couldn't read that audio: {e}")
@@ -2043,7 +2158,7 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
     cid = save_clip(pool, wav, {"chat": chat_id, "ts": time.time(), "dur": dur,
                                 "ref_text": report.get("transcript", ""),
                                 "grade": report.get("grade"),
-                                "lang": collect.get("lang")
+                                "lang": collect.get("lang") or report.get("lang_code")
                                 or dominant_lang_code(report.get("transcript", "")),
                                 "mode": report.get("mode", "clean"),
                                 "timing": report.get("timing")})

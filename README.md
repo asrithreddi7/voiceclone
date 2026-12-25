@@ -32,6 +32,12 @@ carried over as far as the model allows.
   stacks more clips onto a saved voice anytime and re-trains on `/done`;
   `/pool <name>` lists pool clips; `/cancelstack` discards only the current
   session's clips. Pools are per voice + per language.
+- 🌍 **Recording language ID** — Whisper alone mislabels Roman Hinglish as
+  "English" (measured: 97% confident, garbled). Two-pass ID cross-checks the
+  transcript script + fuzzy Roman-Indic markers, re-runs forced-language with
+  a native-script primer on disagreement, and accepts hints from `/lang`,
+  `/stack <name> <lang>`, or a bot script you just read. Report shows the
+  detected language + confidence; `/transcript` always overrides.
 - 📝 **Whisper transcript** (faster-whisper `base`, CPU int8, model cached in
   Actions) sent as the reference text; fix it anytime with `/transcript …`.
 - ⏱ **Timing profile**: speaking pace (words/s) and pause % are measured from
@@ -147,6 +153,17 @@ ARCHITECTURE (follow exactly unless a check proves part impossible)
   with numpy interp, pass the ARRAY to model.transcribe (never a file path —
   the PyAV decode path breaks across versions). vad_filter=True, beam_size=1.
   Cache ~/.cache/huggingface/hub in the workflow (actions/cache).
+  LANGUAGE ID is two-pass and evidence-based (measured live: Whisper alone
+  calls Roman-code-switched Hinglish "English" at 97% and garbles words):
+  pass 1 auto (or hinted) returns {text, language, probability}; cross-check
+  the transcript's script + fuzzy Roman-Indic marker words (merged tokens
+  like "yehmeri" still count); if script/hint disagrees or confidence <0.75,
+  re-run FORCED to that language with a native-script initial_prompt primer.
+  Accept the forced transcript only if >=60% of the auto length (forced runs
+  can truncate) — the language TAG comes from hint > transcript script >
+  Whisper language. Hints come from /lang, /stack <name> <lang>, /retrain
+  lang, or reading a bot script in native script (expected language known).
+  Report shows language + Whisper confidence; user can always /transcript-fix.
 - Optional AI polish: POST https://text.pollinations.ai/openai
   {"model":"openai","messages":[...]} keyless; on HTTP 402 read
   "Retry after Ns" and wait. Rewrite text speakable, meaning/numbers intact.
