@@ -132,7 +132,12 @@ ARCHITECTURE (follow exactly unless a check proves part impossible)
   Client flow: multipart POST /gradio_api/upload (field "files", Bearer HF
   token) -> FileData dict; POST /gradio_api/call/studio -> event_id;
   GET .../call/studio/<id> as SSE until event complete/error; download the
-  returned wav URL with the same Bearer token. Steps/guidance/speed/style/
+  returned wav URL with the same Bearer token. IMPORTANT: Gradio error
+  events often arrive as `data: null` (ZeroGPU quota/session failures) —
+  never stringify that into "None" for the user: map null/empty error data
+  to a friendly quota message and fail fast without pointless retries, and
+  pass ALL user-facing errors through an err_text() that substitutes
+  "(no detail returned)" for empty/"None" messages. Steps/guidance/speed/style/
   language/ref_text are per-request payload values. If no Space exists,
   build one from voicestudio-space/app.py pattern (OmniVoice.from_pretrained
   k2-fsa/OmniVoice, @spaces.GPU, api_name="studio") and deploy it; do not

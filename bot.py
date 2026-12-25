@@ -484,6 +484,16 @@ def norm_cmd(t):
     return t.split()[0].split("@")[0].strip() if t and t.split() else ""
 
 
+def err_text(e):
+    """User-safe error string: never 'None', never empty."""
+    s = str(e).strip() if e is not None else ""
+    if not s or s == "None":
+        return f"{type(e).__name__ if e is not None else 'Error'} (no detail returned) — try again in a bit"
+    if s.endswith(": None"):
+        s = s[: -len(": None")].strip()
+    return s[:300]
+
+
 def download_tg(file_id):
     f = tg("getFile", file_id=file_id)
     r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{f['file_path']}", timeout=120)
@@ -1599,8 +1609,18 @@ def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
                             result = data
                             break
                         if cur == "error":
-                            msg = data.get("error") if isinstance(data, dict) else str(data)
-                            raise RuntimeError(str(msg)[:300])
+                            # Gradio error events: data may be null (GPU quota /
+                            # session failures) or a dict with error/message/html.
+                            msg = ""
+                            if isinstance(data, dict):
+                                msg = (data.get("error") or data.get("message")
+                                       or data.get("html") or "")
+                            elif data is not None:
+                                msg = str(data)
+                            msg = re.sub(r"<[^>]+>", " ", str(msg)).strip()
+                            if not msg or msg == "None":
+                                msg = "GPU engine unavailable (quota/session error, no detail returned)"
+                            raise RuntimeError(msg[:300])
             if not result or not isinstance(result, list) or not result[0]:
                 raise RuntimeError("Space returned no audio: " + str(result)[:200])
             url = result[0]["url"] if isinstance(result[0], dict) else result[0]
@@ -1609,13 +1629,16 @@ def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
             return dl.content
         except Exception as e:
             last = e
-            if "quota" in str(e).lower() or "402" in str(e):
+            es = str(e).lower()
+            if any(h in es for h in ("quota", "402", "gpu", "429", "rate limit",
+                                     "session", "unavailable")):
                 raise RuntimeError(
-                    "engine GPU quota used up for today (shared with the video "
-                    "pipelines) — try again in a few hours") from e
+                    "voice engine GPU quota/session used up right now (shared "
+                    "with the video pipelines) — wait a few minutes or try "
+                    "again in a few hours") from e
             if attempt + 1 < retries:
                 time.sleep(4 * (attempt + 1))
-    raise RuntimeError(str(last)[:300])
+    raise RuntimeError(err_text(last) if last is not None else "voice engine failed without details")
 
 
 # ---------------------------------------------------------------- AI polish (Pollinations)
@@ -1644,7 +1667,7 @@ def ai_call(messages, max_tokens=500):
             time.sleep(5)
             continue
         return r.json()["choices"][0]["message"]["content"]
-    raise RuntimeError(str(last) if last else "AI unavailable")
+    raise RuntimeError(err_text(last) if last is not None else "AI unavailable")
 
 
 def polish_text(text):
@@ -2845,7 +2868,7 @@ def dispatch_callback(cb):
                          ref_text=ref_text, params_override=override, voice_meta=meta)
     except Exception as e:
         log.exception("callback error")
-        send(chat_id, f"⚠️ {e}")
+        send(chat_id, f"⚠️ {err_text(e)}")
 
 
 def dispatch(msg):
@@ -2869,7 +2892,7 @@ def dispatch(msg):
             handle_reference(msg, chat_id, caption=caption)
         except Exception as e:
             log.exception("voice handler error")
-            send(chat_id, f"⚠️ Error: {e}")
+            send(chat_id, f"⚠️ Error: {err_text(e)}")
         return
 
     # .txt batch file (caption = /batch [name])
@@ -2881,7 +2904,7 @@ def dispatch(msg):
             handle_batch(msg, chat_id, caption=caption)
         except Exception as e:
             log.exception("batch error")
-            send(chat_id, f"⚠️ {e}")
+            send(chat_id, f"⚠️ {err_text(e)}")
         return
 
     if not text:
@@ -3118,7 +3141,7 @@ def dispatch(msg):
                 send(chat_id, "Unknown command. /help · /voices · /script")
         except Exception as e:
             log.exception("handler error")
-            send(chat_id, f"⚠️ {e}")
+            send(chat_id, f"⚠️ {err_text(e)}")
         return
 
     # plain text
@@ -3143,7 +3166,7 @@ def dispatch(msg):
             do_clone(chat_id, text)
     except Exception as e:
         log.exception("clone error")
-        send(chat_id, f"⚠️ {e}")
+        send(chat_id, f"⚠️ {err_text(e)}")
 
 
 # ---------------------------------------------------------------- main
