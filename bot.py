@@ -47,6 +47,7 @@ pending.enc (staged voice, 24 h), voices/<name>.enc (library), meta.enc
 Personal use only — clone voices you have permission to use.
 """
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -61,6 +62,7 @@ import time
 import wave
 import zipfile
 from array import array
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
@@ -80,6 +82,7 @@ LEGACY_REF_ENC = os.path.join(STATE_DIR, "ref.enc")   # v1 state, migrated on lo
 VOICES_DIR = os.path.join(STATE_DIR, "voices")
 CLIPS_DIR = os.path.join(STATE_DIR, "clips")   # multi-audio pools: clips/<pool>/<id>.enc
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")     # sealed retry-queue job snapshots
+CACHE_DIR = os.path.join(STATE_DIR, "cache")   # sealed clone-result cache (hash-keyed)
 POOL_MAX_CLIPS = 20
 QUEUE_MAX_PER_CHAT = 5
 KOKORO_DIR = os.environ.get("KOKORO_DIR", "kokoro-models")
@@ -107,7 +110,9 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "quality", "repeat", "history", "redo", "batch", "lang",
             "pronounce", "mode", "to", "autotranslate", "stack", "collect",
             "add", "done", "cancelstack", "pool", "stackmode", "stacking",
-            "restart", "jobs", "canceljob", "clearjobs", "fallback"}
+            "restart", "jobs", "canceljob", "clearjobs", "fallback", "styles",
+            "settings", "test", "audiobook", "narrate", "schedule",
+            "schedules", "cancelschedule"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -220,11 +225,76 @@ _TANGLISH = {"enna", "eppa", "eppo", "romba", "nalla", "konjam", "inga",
              "anga", "ipdi", "apdi", "mudiyum", "theriyum", "illai",
              "irukka", "irukken", "saapten", "sapten", "ponga", "vaanga",
              "kekren", "seiren", "panren", "epdi", "evlo", "mudiyathu",
-             "kelambi", "vandhen", "poren", "varen"}
+             "kelambi", "vandhen", "poren", "varen", "vanakkam", "idhu",
+             "adhu", "naanu", "naan", "neenga", "innaiku", "naalai",
+             "kaalai", "maalai", "iruku", "irukku", "sollu", "paaru",
+             "veedu", "saapadu", "thanni", "epidi", "rompa"}
 _TELUGLISH = {"enti", "ela", "ante", "nenu", "meeru", "unnaru", "undi",
               "unda", "chestunna", "chesanu", "ekkada", "ivvala", "baaga",
               "chala", "ippudu", "appudu", "undali", "kadhu", "avunu",
-              "telusu", "cheppu", "elaa", "unnava", "unna"}
+              "telusu", "cheppu", "elaa", "unnava", "unna", "namaskaram",
+              "bagundi", "bagundhi", "meeku", "naku", "adin", "manchi",
+              "konchem", "vastunna", "potunna", "matladutunna"}
+
+# Roman Tamil -> Tamil script / Roman Telugu -> Telugu script (common words;
+# English loanwords deliberately absent, same rationale as Hinglish).
+_TANGLISH_NATIVE = {
+    "vanakkam": "வணக்கம்", "naan": "நான்", "naanu": "நான்", "nee": "நீ",
+    "neenga": "நீங்கள்", "idhu": "இது", "adhu": "அது", "enna": "என்ன",
+    "eppa": "எப்ப", "eppo": "எப்போ", "epdi": "எப்படி", "epidi": "எப்படி",
+    "enga": "எங்கே", "inga": "இங்கே", "anga": "அங்கே", "ipdi": "இப்படி",
+    "apdi": "அப்படி", "evlo": "எவ்வளவு", "konjam": "கொஞ்சம்",
+    "romba": "ரொம்ப", "rompa": "ரொம்ப", "nalla": "நல்ல", "periya": "பெரிய",
+    "chinna": "சின்ன", "pudhu": "புது", "pazhaya": "பழைய",
+    "innaiku": "இன்னைக்கு", "naalai": "நாளை", "naalaikku": "நாளைக்கு",
+    "nethu": "நேத்து", "kaalai": "காலை", "maalai": "மாலை",
+    "raathiri": "ராத்திரி", "veedu": "வீடு", "kadai": "கடை",
+    "saapadu": "சாப்பாடு", "thanni": "தண்ணி", "veedu": "வீடு",
+    "kaalam": "காலம்", "varusham": "வருஷம்", "maasam": "மாசம்",
+    "vaaram": "வாரம்", "naal": "நாள்", "neram": "நேரம்", "mani": "மணி",
+    "kaasu": "காசு", "panam": "பணம்", "velai": "வேலை",
+    "irukken": "இருக்கேன்", "irukka": "இருக்கா", "iruku": "இருக்கு",
+    "irukku": "இருக்கு", "poren": "போறேன்", "varen": "வரேன்",
+    "seiren": "செய்றேன்", "panren": "பண்றேன்", "sollu": "சொல்லு",
+    "kelu": "கேளு", "paaru": "பாரு", "saapten": "சாப்பிட்டேன்",
+    "sapten": "சாப்டேன்", "vandhen": "வந்தேன்", "ponen": "போனேன்",
+    "mudiyum": "முடியும்", "mudiyathu": "முடியாது", "theriyum": "தெரியும்",
+    "theriyathu": "தெரியாது", "illai": "இல்லை", "illa": "இல்ல",
+    "aama": "ஆமா", "sari": "சரி", "ponga": "போங்க", "vaanga": "வாங்க",
+    "da": "டா", "di": "டி",
+    "onnu": "ஒன்று", "rendu": "இரண்டு", "moonu": "மூன்று",
+    "naalu": "நான்கு", "anju": "ஐந்து", "aaru": "ஆறு", "ezhu": "ஏழு",
+    "ettu": "எட்டு", "onbadhu": "ஒன்பது", "pathu": "பத்து",
+}
+_TELUGLISH_NATIVE = {
+    "namaskaram": "నమస్కారం", "nenu": "నేను", "meeru": "మీరు",
+    "manam": "మనం", "memu": "మేము", "athanu": "అతను", "ame": "ఆమె",
+    "adi": "అది", "idi": "ఇది", "nenu": "నేను", "nuvvu": "నువ్వు",
+    "naku": "నాకు", "niku": "నీకు", "maku": "మాకు", "meeku": "మీకు",
+    "enti": "ఏంటి", "ela": "ఎలా", "elaa": "ఎలా", "ekkada": "ఎక్కడ",
+    "ikkada": "ఇక్కడ", "akkada": "అక్కడ", "ippudu": "ఇప్పుడు",
+    "appudu": "అప్పుడు", "eppudu": "ఎప్పుడు", "roju": "రోజు",
+    "udayam": "ఉదయం", "sayantram": "సాయంత్రం", "raatri": "రాత్రి",
+    "repu": "రేపు", "ninna": "నిన్న", "chala": "చాలా", "baaga": "బాగా",
+    "konchem": "కొంచెం", "manchi": "మంచి", "pedda": "పెద్ద",
+    "chinna": "చిన్న", "kotha": "కొత్త", "patha": "పాత",
+    "illu": "ఇల్లు", "pani": "పని", "dabbu": "డబ్బు", "dabbulu": "డబ్బులు",
+    "undi": "ఉంది", "unnadu": "ఉన్నాడు", "unnadi": "ఉన్నది",
+    "unnaru": "ఉన్నారు", "unnanu": "ఉన్నాను", "unnava": "ఉన్నావా",
+    "undali": "ఉండాలి", "kadhu": "కాదు", "avunu": "అవును",
+    "cheppu": "చెప్పు", "cheppandi": "చెప్పండి", "chudu": "చూడు",
+    "chudandi": "చూడండి", "chusa": "చూసా", "vintunna": "వింటున్నా",
+    "matladutunna": "మాట్లాడుతున్నా", "chestunna": "చేస్తున్నా",
+    "chesanu": "చేశాను", "chestaru": "చేస్తారు", "vastunna": "వస్తున్నా",
+    "potunna": "పోతున్నా", "thintunna": "తింటున్నా",
+    "kudustunna": "తాగుతున్నా", "kavali": "కావాలి", "telusu": "తెలుసు",
+    "teliyadhu": "తెలియదు", "ardham": "అర్థం", "bagundi": "బాగుంది",
+    "bagundhi": "బాగుంది",
+    "okati": "ఒకటి", "rendu": "రెండు", "moodhu": "మూడు",
+    "naalugu": "నాలుగు", "aidhu": "ఐదు", "aaru": "ఆరు",
+    "edu": "ఏడు", "enimidi": "ఎనిమిది", "thomdi": "తొమ్మిది",
+    "padhi": "పది",
+}
 
 
 def parse_lang_token(token):
@@ -427,6 +497,14 @@ Your speaking pace & pauses are measured and matched automatically.
   `/canceljob <id>` cancels one
 • `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
 • `/batch` — caption a .txt file: get a zip of voice notes back
+• `/audiobook` — caption a .txt file: one MP3, resumes if interrupted
+• `/narrate` — caption a .txt script: narration.wav + lines.json zip
+  (video-pipeline timings: lead/gap/outro)
+• `/schedule daily 9:00 voice1 <text>` — timed clones (IST);
+  `/schedules` lists · `/cancelschedule <id>` cancels
+• `/settings` — tap toggles for stacking/autofix/autotranslate/quality/
+  fallback · `/styles` — one-tap delivery styles ·
+  `/test <voice>` — A/B quality test, tap the winner to save its settings
 • `/stackmode on|off` — stacking toggle (see section 1)
 • `/restart` — restart the bot process (fresh slice, settings kept)
 • `/doctor` — last recording grade + tips · `/transcript <text>` — fix a
@@ -451,6 +529,7 @@ def tg(method, **kw):
 
 
 def send(chat_id, text, markup=None):
+    """Send text; returns first message_id (for progress edits) or None."""
     text = str(text) if text else "(empty)"
     for i in range(0, len(text), 4000):
         body = {"chat_id": chat_id, "text": text[i:i + 4000],
@@ -458,15 +537,26 @@ def send(chat_id, text, markup=None):
         if markup and i == 0:
             body["reply_markup"] = markup
         try:
-            requests.post(f"{API}/sendMessage", json=body, timeout=60)
+            r = requests.post(f"{API}/sendMessage", json=body, timeout=60)
+            if i == 0:
+                try:
+                    return r.json().get("result", {}).get("message_id")
+                except Exception:
+                    return None
         except Exception as e:
-            log.warning("send failed: %s", e)
+            log.warning("send failed: %s", err_text(e))
+            return None
+    return None
 
 
-def send_voice(chat_id, ogg_path, feedback=False):
+def send_voice(chat_id, ogg_path, feedback=False, caption=None, markup=None):
     data = {"chat_id": chat_id}
-    if feedback:
+    if markup is not None:
+        data["reply_markup"] = json.dumps(markup)
+    elif feedback:
         data["reply_markup"] = json.dumps(FEEDBACK_MARKUP)
+    if caption:
+        data["caption"] = caption[:1024]
     with open(ogg_path, "rb") as f:
         r = requests.post(f"{API}/sendVoice", data=data,
                           files={"voice": ("voice.ogg", f, "audio/ogg")}, timeout=180)
@@ -580,7 +670,7 @@ def analyze_wav(wav_bytes):
     if samples is None or not len(samples):
         return {"duration": 0.0, "speech_secs": 0.0, "silence_pct": 100.0,
                 "peak_db": -80.0, "rms_db": -80.0, "clip_pct": 0.0,
-                "noise_db": -80.0, "snr_db": 0.0}
+                "noise_db": -80.0, "snr_db": 0.0, "zcr_median": 0.0}
     sr = params.framerate
     peak = max(max(samples), -min(samples)) if samples else 0
     clip = sum(1 for x in samples if abs(x) >= 32760) / len(samples) * 100
@@ -594,6 +684,18 @@ def analyze_wav(wav_bytes):
     thresh = min(-40.0, max(-58.0, noise + 10.0))
     speech_secs = sum(1 for d in dbs if d > thresh) * 0.1
     silence_pct = (sum(1 for d in dbs if d < -50.0) / len(dbs) * 100) if dbs else 100.0
+    # crude pitch proxy: median zero-crossing rate over speech windows.
+    # Used only to warn when a stacked clip sounds like a different speaker.
+    win = max(1, int(sr * 0.1))
+    zcrs = []
+    for wi, d in enumerate(dbs):
+        if d <= thresh:
+            continue
+        seg = samples[wi * win:(wi + 1) * win]
+        if len(seg) > 1:
+            crossings = sum(1 for a, b in zip(seg, seg[1:]) if (a < 0) != (b < 0))
+            zcrs.append(crossings / (2 * len(seg)) * sr)
+    zcr_median = round(_pct(sorted(zcrs), 0.5), 1) if zcrs else 0.0
     return {
         "duration": round(len(samples) / sr, 1),
         "speech_secs": round(speech_secs, 1),
@@ -603,6 +705,7 @@ def analyze_wav(wav_bytes):
         "clip_pct": round(clip, 2),
         "noise_db": round(noise, 1),
         "snr_db": round(max(0.0, speech_db - noise), 1),
+        "zcr_median": zcr_median,
     }
 
 
@@ -903,6 +1006,30 @@ def _script_match(expected, heard):
     return round(SequenceMatcher(None, a, b).ratio() * 100)
 
 
+def _script_diff(expected, heard):
+    """Word-level diff vs a bot script: (missed_or_different, heard_instead)."""
+    def words(t):
+        return re.findall(r"[^\W_]+", (t or "").lower(), flags=re.UNICODE)
+    a, b = words(expected), words(heard)
+    if not a or not b:
+        return [], []
+    missing, extra = [], []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+        if tag in ("delete", "replace"):
+            missing.extend(a[i1:i2])
+        if tag in ("insert", "replace"):
+            extra.extend(b[j1:j2])
+
+    def _dedup(xs):
+        out = []
+        for x in xs:
+            if x not in out:
+                out.append(x)
+        return out[:8]
+
+    return _dedup(missing), _dedup(extra)
+
+
 def prep_reference(raw, expected_text=None, mode="clean", hint_lang_code=None):
     """Any audio -> (clone-ready wav, duration_s, doctor_report).
 
@@ -997,7 +1124,7 @@ def prep_reference(raw, expected_text=None, mode="clean", hint_lang_code=None):
                   "pause_pct": metrics.get("silence_pct", 0.0),
                   "pace_speed": round(min(1.25, max(0.85, (wps / 2.5) if wps else 1.0)), 2)}
         report = {"grade": grade, "tips": tips, "metrics": metrics,
-                  "transcript": transcript,
+                  "transcript": transcript, "expected_text": expected_text,
                   "match": _script_match(expected_text, transcript) if expected_text else None,
                   "dur": round(dur, 1), "mode": mode, "timing": timing,
                   "lang_code": lang_code,
@@ -1280,6 +1407,16 @@ def _latin_dominant(text):
 
 def _digits_to_words(text):
     return re.sub(r"-?\d[\d,]*(?:\.\d+)?", lambda m: _amount_words(m.group(0)), text)
+
+
+def _transliterate_map(text, mapping):
+    t = _digits_to_words(text or "")
+
+    def _rep(m):
+        w = m.group(0)
+        return mapping.get(w.lower(), w)
+
+    return re.sub(r"[A-Za-z']+", _rep, t)
 
 
 def hinglish_to_devanagari(text):
@@ -1972,7 +2109,7 @@ def effective_params(chat_id, voice_name=None, voice_meta=None):
     best = st.get("best") or {}
     saved = best.get(voice_name) if voice_name else best.get("__staged__")
     if saved:
-        params.update({k: saved[k] for k in ("speed", "quality", "style", "guidance")
+        params.update({k: saved[k] for k in ("speed", "quality", "style", "guidance", "steps")
                        if k in saved})
     return params
 
@@ -1995,33 +2132,111 @@ def _silence_like(wav_bytes, secs):
     return buf.getvalue()
 
 
-def synthesize(text, wav, ref_text="", params=None, pronunciations=None):
+_DIRECTIVE_RE = re.compile(
+    r"\[\s*(/?)\s*([^\]]+?)\s*\]|<\s*(/?)\s*([a-z][a-z0-9 ]{0,30}?)\s*>", re.I)
+
+
+def _directive_runs(text):
+    """Split text on [style]...[/style], <style>...</style>, [pause 1s] tags.
+
+    -> [(style_or_None_or_'__pause__', text_or_secs)] in order. Unknown
+    bracketed text (long, numeric) stays literal.
+    """
+    runs, cur, pos = [], None, 0
+
+    def _add(style, chunk):
+        if chunk is None or not str(chunk).strip():
+            return
+        if runs and runs[-1][0] == style and isinstance(runs[-1][1], str):
+            runs[-1] = (style, runs[-1][1] + " " + str(chunk).strip())
+        else:
+            runs.append((style, str(chunk)))
+
+    for m in _DIRECTIVE_RE.finditer(text or ""):
+        _add(cur, (text or "")[pos:m.start()])
+        closing = bool(m.group(1) or m.group(3))
+        raw = (m.group(2) or m.group(4) or "").strip().lower()
+        if not closing and raw.startswith("pause"):
+            mm = re.search(r"(\d+(?:\.\d+)?)", raw)
+            secs = float(mm.group(1)) if mm else 1.0
+            runs.append(("__pause__", max(0.1, min(3.0, secs))))
+        elif closing:
+            cur = None
+        elif len(raw.split()) <= 4 and re.fullmatch(r"[a-z][a-z0-9 ]*", raw):
+            cur = raw
+        else:
+            _add(cur, m.group(0))
+        pos = m.end()
+    _add(cur, (text or "")[pos:])
+    return runs
+
+
+def _normalized_segments(text, params, pronunciations):
+    """-> [(space_label_or_'__pause__', body_or_secs, style_or_None)]."""
+    segs = []
+    for style, run in _directive_runs(text):
+        if style == "__pause__":
+            segs.append(("__pause__", run, None))
+            continue
+        for label, seg in segment_by_language(run, params.get("lang")):
+            if label == "English":
+                body = normalize_text(seg, pronunciations)
+            elif label == "Hindi" and _latin_dominant(seg):
+                body = light_normalize(hinglish_to_devanagari(seg), pronunciations)
+            elif label in ("Tamil", "Telugu") and _latin_dominant(seg):
+                mapping = _TANGLISH_NATIVE if label == "Tamil" else _TELUGLISH_NATIVE
+                body = light_normalize(_transliterate_map(seg, mapping), pronunciations)
+            else:
+                body = light_normalize(seg, pronunciations)
+            if body:
+                segs.append((label, body, style))
+    return segs
+
+
+def _spoken_text(text, params, pronunciations):
+    return " ".join(b for l, b, _s in _normalized_segments(text, params, pronunciations)
+                    if l != "__pause__" and isinstance(b, str))
+
+
+def synthesize(text, wav, ref_text="", params=None, pronunciations=None, progress_cb=None):
     """Speak text with reference wav, routing each segment to its language.
 
-    English segments get full say-it-right normalization; other languages get
-    light cleanup. Chunk outputs are joined with a pause gap sized by params.
+    Inline directives ([whisper]...[/whisper], [pause 1s]) set per-run style
+    and insert real silences. Chunk outputs join with params['gap'] pauses.
     """
     params = params or {}
     preset = QUALITY_PRESETS.get(params.get("quality", "balanced"), QUALITY_PRESETS["balanced"])
-    segments = segment_by_language(text, params.get("lang"))
-    fd = space_upload(wav)
-    outs = []
-    for label, seg in segments:
-        if label == "English":
-            body = normalize_text(seg, pronunciations)
-        elif label == "Hindi" and _latin_dominant(seg):
-            body = light_normalize(hinglish_to_devanagari(seg), pronunciations)
-        elif label in ("Tamil", "Telugu") and _latin_dominant(seg):
-            body = light_normalize(_digits_to_words(seg), pronunciations)
+    plan = []
+    for label, body, style in _normalized_segments(text, params, pronunciations):
+        if label == "__pause__":
+            plan.append((label, body, None))
         else:
-            body = light_normalize(seg, pronunciations)
-        for chunk in split_chunks(body):
+            for chunk in split_chunks(body):
+                plan.append((label, chunk, style))
+    if not plan:
+        raise RuntimeError("nothing to speak after cleanup")
+    fd = space_upload(wav) if any(l != "__pause__" for l, _b, _s in plan) else None
+    outs, total = [], len(plan)
+
+    def _prog(done):
+        if progress_cb:
+            try:
+                progress_cb(done, total)
+            except Exception:
+                pass
+
+    _prog(0)
+    for i, (label, chunk, style) in enumerate(plan, 1):
+        if label == "__pause__":
+            outs.append(_silence_like(wav, float(chunk)))
+        else:
             outs.append(space_clone(
                 chunk, fd, speed=params.get("speed", 1.0),
                 steps=params.get("steps", preset["steps"]),
                 guidance=params.get("guidance", preset["guidance"]),
-                instruct=params.get("style", ""), ref_text=ref_text,
+                instruct=style or params.get("style", ""), ref_text=ref_text,
                 language=label))
+        _prog(i)
     if not outs:
         raise RuntimeError("nothing to speak after cleanup")
     gap = float(params.get("gap", 0.15) or 0)
@@ -2034,6 +2249,69 @@ def synthesize(text, wav, ref_text="", params=None, pronunciations=None):
             parts.append(o)
         return concat_wavs(parts)
     return concat_wavs(outs)
+
+
+def _cache_key(chat_id, text, wav, ref_text, params, pronunciations):
+    h = hashlib.sha256()
+    h.update(str(chat_id).encode())
+    h.update((text or "").encode())
+    h.update(hashlib.sha256(wav or b"").hexdigest().encode())
+    h.update((ref_text or "").encode())
+    h.update(json.dumps(params or {}, sort_keys=True, default=str).encode())
+    h.update(json.dumps(pronunciations or {}, sort_keys=True).encode())
+    return h.hexdigest()[:32]
+
+
+def _cache_get(key):
+    return load_blob(os.path.join(CACHE_DIR, key + ".enc"))
+
+
+def _cache_put(key, wav):
+    try:
+        save_blob(os.path.join(CACHE_DIR, key + ".enc"), wav)
+        files = sorted(
+            (os.path.getmtime(os.path.join(CACHE_DIR, f))
+             for f in os.listdir(CACHE_DIR) if f.endswith(".enc")))
+        while len(files) > 20:   # prune oldest, keep cache bounded
+            oldest = min(files)
+            for f in os.listdir(CACHE_DIR):
+                p = os.path.join(CACHE_DIR, f)
+                if f.endswith(".enc") and os.path.getmtime(p) == oldest:
+                    os.remove(p)
+                    files.remove(oldest)
+                    break
+    except Exception as e:
+        log.warning("clone cache put failed: %s", err_text(e))
+
+
+def _clarity_score(text, out_wav, params, pronunciations):
+    """Whisper-transcribe our own output; score word match vs intended text.
+
+    Returns 0-100 or None when not comparable (no transcript, script mismatch).
+    """
+    try:
+        expected = _spoken_text(text, params, pronunciations)
+        if not re.findall(r"[^\W_]+", expected.lower()):
+            return None
+        hint = params.get("lang") or dominant_lang_code(text)
+        res = transcribe_audio_full(out_wav, hint_code=hint if hint in LANG_CODES else None)
+        heard = res.get("text") or ""
+        if not heard:
+            return None
+
+        def _natlat(t):
+            counts, specific = _script_counts(t)
+            return (counts["devanagari"] + counts["arabic"] + sum(specific.values()),
+                    counts["latin"])
+
+        en, el = _natlat(expected)
+        hn, hl = _natlat(heard)
+        if (en > el and hl > hn) or (el > en and hn > hl):
+            return None   # scripts differ (e.g. Devanagari expected, Roman heard)
+        return _script_match(expected, heard)
+    except Exception as e:
+        log.warning("clarity check unavailable: %s", err_text(e))
+        return None
 
 
 FEEDBACK_MARKUP = {"inline_keyboard": [[
@@ -2050,15 +2328,78 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
     if "gap" not in params:
         pause_pct = float(((voice_meta or {}).get("timing") or {}).get("pause_pct", 20) or 20)
         params["gap"] = 0.28 if pause_pct >= 35 else 0.10 if pause_pct <= 12 else 0.18
-    out = synthesize(text, wav, ref_text=ref_text, params=params,
-                     pronunciations=effective_pronunciations(chat_id, voice_name))
+    prons = effective_pronunciations(chat_id, voice_name)
+
+    cache_key = _cache_key(chat_id, text, wav, ref_text, params, prons)
+    out = _cache_get(cache_key)
+    from_cache = out is not None
+
+    progress_mid = None
+
+    def _prog(done, total):
+        if not progress_mid or total <= 1:
+            return
+        try:
+            tg("editMessageText", chat_id=chat_id, message_id=progress_mid,
+               text=f"⏳ Cloning… chunk {done}/{total}")
+        except Exception:
+            pass
+
+    if record and len(text) > 700:
+        progress_mid = send(chat_id, "⏳ Cloning… starting")
+
+    def _drop_progress():
+        if progress_mid:
+            try:
+                tg("deleteMessage", chat_id=chat_id, message_id=progress_mid)
+            except Exception:
+                pass
+
+    try:
+        if not from_cache:
+            out = synthesize(text, wav, ref_text=ref_text, params=params,
+                             pronunciations=prons,
+                             progress_cb=_prog if progress_mid else None)
+    except Exception:
+        _drop_progress()
+        raise
+
+    clarity = None
+    if record and not from_cache:
+        clarity = _clarity_score(text, out, params, prons)
+        if clarity is not None and clarity < 85:
+            # one automatic retry: max steps + stronger guidance
+            preset = QUALITY_PRESETS.get(params.get("quality", "balanced"),
+                                         QUALITY_PRESETS["balanced"])
+            adj = dict(params)
+            adj["steps"] = 48
+            adj["guidance"] = min(3.5, float(params.get("guidance", preset["guidance"])) + 0.5)
+            try:
+                out2 = synthesize(text, wav, ref_text=ref_text, params=adj,
+                                  pronunciations=prons)
+                score2 = _clarity_score(text, out2, adj, prons)
+                if score2 is not None and clarity is not None and score2 > clarity:
+                    out, clarity, params = out2, score2, adj
+                    log.info("clarity retry improved: %s%%", clarity)
+            except Exception as re_:
+                log.warning("clarity retry failed: %s", err_text(re_))
+    if not from_cache:
+        _cache_put(cache_key, out)
+    _drop_progress()
+
+    caption = f"🎯 Clarity {clarity}%" if clarity is not None else None
     with tempfile.TemporaryDirectory() as td:
         ogg = wav_to_ogg(out, os.path.join(td, "out.ogg"))
-        send_voice(chat_id, ogg, feedback=record and feedback)
+        send_voice(chat_id, ogg, feedback=record and feedback, caption=caption)
     if record:
+        preset = QUALITY_PRESETS.get(params.get("quality", "balanced"),
+                                     QUALITY_PRESETS["balanced"])
         used = {k: params[k] for k in ("speed", "quality", "style") if k in params}
         if "guidance" in params:
             used["guidance"] = params["guidance"]
+        used["steps"] = int(params.get("steps", preset["steps"]))
+        if clarity is not None:
+            used["clarity"] = clarity
         st = chat_settings(chat_id)
         hist = (st.get("history") or []) + [{
             "text": text[:500], "voice": voice_name or "staged",
@@ -2068,7 +2409,8 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
                        last_clone={"voice": voice_name or "__staged__",
                                    "text": text[:1000], "params": used},
                        history=hist[-20:])
-    log.info("cloned %d chars -> chat %s", len(text), chat_id)
+    log.info("cloned %d chars -> chat %s (clarity=%s cache=%s)",
+             len(text), chat_id, clarity, from_cache)
     return params
 
 
@@ -2175,6 +2517,8 @@ def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=F
         q_override = dict(override)
         q_override.setdefault("steps", 16)   # retry cheap first when quota frees
         jid = enqueue_job(chat_id, text, wav, label, ref_text, q_override, meta)
+        if jid:
+            _dispatch_cpu_fallback(jid)   # HF-free CPU clone starts NOW, not next slice
         if jid:
             send(chat_id, "⏳ Voice engine GPU quota/session is busy right now — "
                           "your clone is *QUEUED* and retries automatically. "
@@ -2464,6 +2808,7 @@ def cmd_pool(chat_id, arg):
     pools = [(name, None)] + [(pool_key_for(name, e["lang"]), e["lang"])
                                for e in entries if e["lang"]]
     seen = set()
+    primary_pool, primary_clips = None, []
     for pool, lang in pools:
         if pool in seen:
             continue
@@ -2476,7 +2821,15 @@ def cmd_pool(chat_id, arg):
             m = c["meta"]
             lines.append(f"  {i}. {m.get('dur', '?')}s · grade {m.get('grade', '?')} · "
                          f"“{(m.get('ref_text') or '')[:60]}”")
-    send(chat_id, "\n".join(lines))
+        if primary_pool is None and clips:
+            primary_pool, primary_clips = pool, clips
+    markup = None
+    if primary_pool:
+        rows = [[{"text": f"▶️ Listen {i}", "callback_data": f"vc_clip_{primary_pool}_{i}"},
+                 {"text": f"🗑 Delete {i}", "callback_data": f"vc_clipdel_{primary_pool}_{i}"}]
+                for i in range(1, min(len(primary_clips), 10) + 1)]
+        markup = {"inline_keyboard": rows}
+    send(chat_id, "\n".join(lines), markup=markup)
 
 
 def format_report(report):
@@ -2513,6 +2866,12 @@ def format_report(report):
         verdict = "great match" if report["match"] >= 90 else \
             "mostly there" if report["match"] >= 70 else "lots missed — check the script"
         lines.append(f"🎯 Script match: {report['match']}% ({verdict})")
+        _missed, _extra = _script_diff(report.get("expected_text") or "",
+                                       report.get("transcript") or "")
+        if _missed:
+            lines.append("• Missed/different words: " + ", ".join(_missed))
+        if _extra:
+            lines.append("• Heard instead: " + ", ".join(_extra))
     return "\n".join(lines)
 
 
@@ -2552,7 +2911,8 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
                                 "lang": collect.get("lang") or report.get("lang_code")
                                 or dominant_lang_code(report.get("transcript", "")),
                                 "mode": report.get("mode", "clean"),
-                                "timing": report.get("timing")})
+                                "timing": report.get("timing"),
+                                "zcr": (report.get("metrics") or {}).get("zcr_median", 0.0)})
     upd = {"expected_text": None, "last_report": report,
            "suggest_name": next_suggested_name(chat_id),
            "retrain": None, "retrain_lang": None}
@@ -2570,6 +2930,18 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
     clips_now = (load_pending_pool(chat_id) if pool == "pending"
                  else load_pool(pool, chat_id))
     count = len(clips_now)
+    if count >= 2 and (collect or stack_on):
+        _cur = next((c for c in clips_now if c["id"] == cid), None)
+        _new_z = float(((_cur or {}).get("meta") or {}).get("zcr") or 0)
+        _prev_zs = sorted(float(c["meta"].get("zcr") or 0) for c in clips_now
+                           if c["id"] != cid and float(c["meta"].get("zcr") or 0) > 0)
+        if _new_z > 0 and _prev_zs:
+            _base = _prev_zs[len(_prev_zs) // 2]
+            if _base and (_new_z / _base > 1.45 or _new_z / _base < 0.69):
+                send(chat_id, "⚠️ This clip's pitch profile differs a lot from the "
+                              "stacked clips — different speaker? Stacking a "
+                              "different person blurs the voice. /cancelstack "
+                              "discards this session if it was a mistake.")
     if collect:
         label = f"`/{collect['name']}`" if collect.get("name") else "the staged voice"
         if caption and caption.strip():
@@ -2616,6 +2988,291 @@ def handle_reference(msg, chat_id, caption=None, source_msg=None):
         ask_what_next(chat_id, dur, cloned=True, count=count)
     else:
         ask_what_next(chat_id, dur, count=count)
+
+
+def _file_voice_and_lines(msg, chat_id, caption, source_msg, usage):
+    """Shared txt-file handling: -> (voice_name, raw_text, lines) or (None,None,None) after replying."""
+    doc = (source_msg or msg).get("document") or {}
+    if not doc.get("file_id"):
+        send(chat_id, usage)
+        return None, None, None
+    tokens = (caption or "").split()
+    voice_name = None
+    if len(tokens) > 1:
+        voice_name = valid_name(tokens[1])
+        if not voice_name:
+            send(chat_id, "❌ Bad voice name. /voices to list.")
+            return None, None, None
+    try:
+        raw = download_tg(doc["file_id"]).decode("utf-8", errors="replace")
+    except Exception as e:
+        send(chat_id, f"⚠️ Couldn't read that file: {err_text(e)}")
+        return None, None, None
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    return voice_name, raw, lines
+
+
+def _file_params(chat_id, meta, label):
+    params = effective_params(chat_id, label, meta)
+    if "gap" not in params:
+        pause_pct = float(((meta or {}).get("timing") or {}).get("pause_pct", 20) or 20)
+        params["gap"] = 0.28 if pause_pct >= 35 else 0.10 if pause_pct <= 12 else 0.18
+    return params, effective_pronunciations(chat_id, label)
+
+
+def handle_audiobook(msg, chat_id, caption="", source_msg=None):
+    """Txt file (caption /audiobook [voice]) -> one MP3, resumable per line."""
+    voice_name, raw, lines = _file_voice_and_lines(
+        msg, chat_id, caption, source_msg,
+        "🎧 Usage: send a .txt file with caption /audiobook [voicename], "
+        "or reply to a .txt with /audiobook [voicename]. One paragraph per line.")
+    if lines is None:
+        return
+    if len(lines) > 120 or sum(len(l) for l in lines) > 30000:
+        send(chat_id, "❌ Too long — max 120 lines / 30,000 characters per audiobook.")
+        return
+    meta, wav, label, ref_text = resolve_voice(chat_id, voice_name,
+                                               text="\n".join(lines[:3]))
+    if wav is None:
+        send(chat_id, "🎤 No voice yet — send a voice note first or name a saved voice.")
+        return
+    params, prons = _file_params(chat_id, meta, label)
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    prog = chat_settings(chat_id).get("audiobook") or {}
+    start = prog.get("index", 0) if (prog.get("hash") == digest
+                                    and prog.get("voice") == (label or "staged")) else 0
+    if start >= len(lines):
+        start = 0
+    send(chat_id, f"🎧 Audiobook {'resuming at line ' + str(start + 1) if start else 'starting'} "
+                  f"— {len(lines)} line(s) in {label or 'staged voice'}. This runs line by line; progress is saved, re-send the same file to resume.")
+    parts = []
+    for i in range(start, len(lines)):
+        parts.append(synthesize(lines[i][:2000], wav, ref_text=ref_text,
+                                params=params, pronunciations=prons))
+        update_setting(chat_id, audiobook={"hash": digest, "index": i + 1,
+                                           "voice": label or "staged",
+                                           "total": len(lines)})
+        if (i - start + 1) % 10 == 0 and i + 1 < len(lines):
+            send(chat_id, f"🎧 …{i + 1}/{len(lines)} lines done")
+    joined = concat_wavs(parts)
+    with tempfile.TemporaryDirectory() as td:
+        wp = os.path.join(td, "book.wav")
+        open(wp, "wb").write(joined)
+        mp3 = os.path.join(td, "audiobook.mp3")
+        _ffmpeg(["-i", wp, "-codec:a", "libmp3lame", "-b:a", "96k", mp3], timeout=600)
+        send_document(chat_id, mp3,
+                      caption=f"🎧 Audiobook ({start + 1}–{len(lines)} of {len(lines)} lines)"
+                                + (f" in /{label}" if label else ""))
+    update_setting(chat_id, audiobook=None)
+    log.info("audiobook done: lines %s-%s -> chat %s", start + 1, len(lines), chat_id)
+
+
+def handle_narrate(msg, chat_id, caption="", source_msg=None):
+    """Txt script (caption /narrate [voice]) -> narration.wav + lines.json zip.
+
+    Format matches the faceless-shorts pipeline (voice.py output):
+    lead 0.45 s, 0.3 s gap between lines, outro 0.9 s.
+    """
+    voice_name, _raw, lines = _file_voice_and_lines(
+        msg, chat_id, caption, source_msg,
+        "🎬 Usage: send a .txt script with caption /narrate [voicename], "
+        "or reply to a .txt with /narrate [voicename]. One line per cut.")
+    if lines is None:
+        return
+    lines = [l[:1000] for l in lines[:30]]
+    if not lines:
+        send(chat_id, "📄 Script file has no lines.")
+        return
+    meta, wav, label, ref_text = resolve_voice(chat_id, voice_name, text=lines[0])
+    if wav is None:
+        send(chat_id, "🎤 No voice yet — send a voice note first or name a saved voice.")
+        return
+    params, prons = _file_params(chat_id, meta, label)
+    send(chat_id, f"🎬 Narrating {len(lines)} line(s) in {label or 'staged voice'}…")
+    lead = _silence_like(wav, 0.45)
+    parts, metas, t = [lead], [], 0.45
+    for i, line in enumerate(lines):
+        out = synthesize(line, wav, ref_text=ref_text, params=params, pronunciations=prons)
+        dur = _wav_duration(out)
+        metas.append({"i": i, "text": line, "start": round(t, 3), "end": round(t + dur, 3)})
+        parts.append(out)
+        t += dur
+        if i + 1 < len(lines):
+            parts.append(_silence_like(out, 0.3))
+            t += 0.3
+    parts.append(_silence_like(wav, 0.9))
+    narration = concat_wavs(parts)
+    lines_json = {"duration": round(_wav_duration(narration), 3),
+                  "voice": label or "staged",
+                  "speed": params.get("speed", 1.0), "lines": metas}
+    with tempfile.TemporaryDirectory() as td:
+        open(os.path.join(td, "narration.wav"), "wb").write(narration)
+        open(os.path.join(td, "lines.json"), "w").write(json.dumps(lines_json, indent=1, ensure_ascii=False))
+        zpath = os.path.join(td, "narration.zip")
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(os.path.join(td, "narration.wav"), "narration.wav")
+            zf.write(os.path.join(td, "lines.json"), "lines.json")
+        send_document(chat_id, zpath,
+                      caption=f"🎬 Narration ready ({len(lines)} lines"
+                                f"{', /' + label if label else ''})")
+    log.info("narrate done: %d lines -> chat %s", len(lines), chat_id)
+
+
+# ---------------------------------------------------------------- schedules (IST)
+IST = timezone(timedelta(hours=5, minutes=30))
+_SCHED_RUNNING = {"on": False}
+
+
+def _parse_clock(token):
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", (token or "").strip().lower())
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if ap == "pm" else 0)
+    if h > 23 or mi > 59:
+        return None
+    return h, mi
+
+
+def _next_schedule(spec_tokens, now_ts=None):
+    """-> (epoch, label, kind) for 'in 2h' | 'daily 9:00' | 'today 21:30' | 'tomorrow 8am' (IST)."""
+    toks = [t.lower() for t in spec_tokens]
+    now_ts = time.time() if now_ts is None else now_ts
+    if len(toks) == 2 and toks[0] == "in":
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)(m|min|h|hr|d)", toks[1])
+        if not m:
+            return None, None, None
+        mult = {"m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400}[m.group(2)]
+        return now_ts + float(m.group(1)) * mult, f"in {toks[1]}", "once"
+    if len(toks) == 2 and toks[0] in ("daily", "today", "tomorrow"):
+        parsed = _parse_clock(toks[1])
+        if not parsed:
+            return None, None, None
+        h, mi = parsed
+        local = datetime.fromtimestamp(now_ts, IST)
+        cand = local.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if toks[0] == "tomorrow":
+            cand += timedelta(days=1)
+        return cand.timestamp(), f"{toks[0]} {toks[1]} IST", toks[0]
+    return None, None, None
+
+
+def cmd_schedule(chat_id, arg):
+    tokens = (arg or "").split()
+    if len(tokens) >= 3 and tokens[0].lower() == "in":
+        spec, rest = tokens[:2], tokens[2:]
+    elif len(tokens) >= 3 and tokens[0].lower() in ("daily", "today", "tomorrow"):
+        spec, rest = tokens[:2], tokens[2:]
+    else:
+        send(chat_id, "⏰ Usage: /schedule <in 2h | daily 9:00 | today 21:30 | tomorrow 8am> "
+                      "<voicename|-> <text>\nExamples:\n"
+                      "/schedule daily 9:00 voice1 Good morning everyone!\n"
+                      "/schedule in 30m - Happy birthday!")
+        return
+    voice_tok, text = rest[0], " ".join(rest[1:]).strip()
+    voice = None if voice_tok == "-" else valid_name(voice_tok)
+    if voice_tok != "-" and not voice:
+        send(chat_id, "❌ Voice must be a saved name from /voices, or - for staged/last voice.")
+        return
+    if not text:
+        send(chat_id, "❌ Add the text for the bot to speak at that time.")
+        return
+    next_ts, label, kind = _next_schedule(spec)
+    if next_ts is None or (kind == "today" and next_ts <= time.time()):
+        send(chat_id, "❌ That time is invalid or already past today (times are IST).")
+        return
+    st = chat_settings(chat_id)
+    schedules = list(st.get("schedules") or [])
+    if len(schedules) >= 10:
+        send(chat_id, "❌ Schedule limit reached (10). /cancelschedule <id> frees one.")
+        return
+    sid = str(time.time_ns())
+    schedules.append({"id": sid, "text": text[:1000], "voice": voice,
+                      "next_ts": next_ts, "kind": kind, "label": label})
+    update_setting(chat_id, schedules=schedules)
+    when = time.strftime("%b %d %H:%M", time.localtime(next_ts))
+    send(chat_id, f"⏰ Scheduled ({label}) — first delivery {when} IST, "
+                  f"voice {('/' + voice) if voice else '(staged/last)'}, id `{sid[-6:]}`. "
+                  f"/schedules lists · /cancelschedule {sid[-6:]} cancels.")
+
+
+def cmd_schedules(chat_id):
+    schedules = chat_settings(chat_id).get("schedules") or []
+    if not schedules:
+        send(chat_id, "⏰ No scheduled clones. /schedule daily 9:00 <voice|-> <text>")
+        return
+    lines = ["⏰ *Scheduled clones*", ""]
+    for s in schedules:
+        when = time.strftime("%b %d %H:%M", time.localtime(s["next_ts"]))
+        lines.append(f"• `{s['id'][-6:]}` {when} IST ({s.get('label')}) "
+                     f"[/{s['voice']}] {s.get('text', '')[:60]}")
+    lines.append("\nCancel: /cancelschedule <id>")
+    send(chat_id, "\n".join(lines))
+
+
+def cmd_cancelschedule(chat_id, arg):
+    token = (arg or "").strip()
+    st = chat_settings(chat_id)
+    schedules = list(st.get("schedules") or [])
+    kept = [s for s in schedules
+            if not (s["id"].endswith(token) or s["id"] == token)]
+    if len(kept) == len(schedules):
+        send(chat_id, f"❌ No schedule matching `{token}`. /schedules to list.")
+        return
+    update_setting(chat_id, schedules=kept)
+    send(chat_id, f"🗑 Schedule `{token}` cancelled.")
+
+
+def _run_schedule(sid, chat_id):
+    try:
+        st = chat_settings(chat_id)
+        schedules = list(st.get("schedules") or [])
+        sched = next((s for s in schedules if s["id"] == sid), None)
+        if not sched:
+            return
+        # reschedule/remove BEFORE cloning so a slice-end can't double-send
+        new_list = []
+        for s in schedules:
+            if s["id"] != sid:
+                new_list.append(s)
+            elif s.get("kind") == "daily":
+                nxt = float(s["next_ts"])
+                while nxt <= time.time():
+                    nxt += 86400
+                new_list.append(dict(s, next_ts=nxt))
+        update_setting(chat_id, schedules=new_list)
+        meta, wav, label, ref = resolve_voice(chat_id, sched.get("voice"),
+                                              text=sched.get("text", ""))
+        if wav is None:
+            send(chat_id, f"⏰ Scheduled clone skipped — voice "
+                          f"{('/' + sched['voice']) if sched.get('voice') else '(staged)'} not found.")
+            return
+        clone_speech(chat_id, sched.get("text", ""), wav, voice_name=label,
+                     ref_text=ref, voice_meta=meta)
+        send(chat_id, "⏰ Scheduled clone delivered above.")
+    except Exception as e:
+        log.exception("schedule run failed")
+        try:
+            send(chat_id, f"⚠️ Scheduled clone failed: {err_text(e)}")
+        except Exception:
+            pass
+    finally:
+        _SCHED_RUNNING["on"] = False
+
+
+def maybe_process_schedules():
+    if _SCHED_RUNNING["on"]:
+        return
+    now = time.time()
+    for chat_str, st in load_settings().items():
+        for s in st.get("schedules") or []:
+            if float(s.get("next_ts") or 0) <= now:
+                _SCHED_RUNNING["on"] = True
+                pool.submit(_run_schedule, s["id"], int(chat_str))
+                return
 
 
 def handle_batch(msg, chat_id, caption="", source_msg=None):
@@ -2716,7 +3373,10 @@ def cmd_voices(chat_id):
         suffix = f" · also: {', '.join(variants)}" if variants else ""
         lines.append(f"/{name} — {main['dur']} s · saved {age}{suffix}\n"
                      f"   use: /{name} <text>")
-    send(chat_id, "\n".join(lines))
+    rows = [[{"text": f"🎙 /{n}", "callback_data": f"vc_voice_{n}"}]
+            for n in sorted(by_name)[:12]]
+    send(chat_id, "\n".join(lines) + "\n\nTap a voice for actions →",
+         markup={"inline_keyboard": rows} if rows else None)
 
 
 def cmd_forget(chat_id, arg):
@@ -3066,6 +3726,122 @@ def _authorized(uid):
     return bool(ALLOWED) and uid in ALLOWED
 
 
+STYLE_PRESETS = {
+    "narrator": "warm, clear documentary narrator",
+    "whisper": "soft whispering voice, close and intimate",
+    "excited": "bright, excited and energetic",
+    "news": "professional newsreader, measured and formal",
+    "story": "warm expressive storyteller",
+    "calm": "calm, gentle and soothing",
+    "funny": "playful and humorous, smiling voice",
+    "serious": "serious, deep and authoritative",
+}
+STYLE_MARKUP = {"inline_keyboard": [
+    [{"text": f"🎭 {k}", "callback_data": f"vc_style_{k}"} for k in pair]
+    for pair in (list(STYLE_PRESETS)[i:i + 2] for i in range(0, len(STYLE_PRESETS), 2))
+]}
+MAIN_MARKUP = {"inline_keyboard": [
+    [{"text": "🎓 Teach a voice", "callback_data": "vc_menu_script"},
+     {"text": "🎙 My voices", "callback_data": "vc_menu_voices"}],
+    [{"text": "🎛 Settings", "callback_data": "vc_menu_settings"},
+     {"text": "📊 Status", "callback_data": "vc_menu_status"}],
+    [{"text": "❓ Full help", "callback_data": "vc_menu_help"}],
+]}
+
+
+def cmd_styles(chat_id):
+    send(chat_id, "🎭 Pick a delivery style (applies to future clones; "
+                  "/style off clears, /style <free text> customises):",
+         markup=STYLE_MARKUP)
+
+
+def _voice_markup(name):
+    return {"inline_keyboard": [
+        [{"text": "🎤 Speak with it", "callback_data": f"vc_speak_{name}"},
+         {"text": "🧩 Add clips", "callback_data": f"vc_add_{name}"}],
+        [{"text": "🔁 Retrain", "callback_data": f"vc_retrain_{name}"},
+         {"text": "🧩 Pool clips", "callback_data": f"vc_pool_{name}"}],
+        [{"text": "🗑 Delete voice", "callback_data": f"vc_del_{name}"}],
+    ]}
+
+
+def _set_stacking(chat_id, on):
+    if on:
+        update_setting(chat_id, stack_on=True)
+        return
+    coll = _active_collect(chat_id)
+    pool = coll.get("pool") or "pending"
+    if pool == "pending":
+        clear_pending()
+    else:
+        for cid in coll.get("clip_ids") or []:
+            delete_clip(pool, cid)
+    update_setting(chat_id, stack_on=False, collect=None, train_mode=None,
+                   retrain=None, retrain_lang=None, await_name=None)
+
+
+def cmd_settings(chat_id):
+    st = chat_settings(chat_id)
+
+    def _st(v):
+        return "ON" if v else "OFF"
+
+    cur_q = st.get("quality", "balanced")
+    fb = st.get("fallback_voice", "am_onyx") or "am_onyx"
+    lines = ["🎛 *Settings*", "",
+             f"🧩 Stacking: {_st(st.get('stack_on'))} · 🤖 Autofix: {_st(st.get('autofix'))} · "
+             f"🌍 Autotranslate: {_st(st.get('autotranslate'))}",
+             f"⚙️ Quality: {cur_q} · ⏩ Speed: {st.get('speed', 1.0)}x · "
+             f"🎭 Style: {st.get('style') or '(none)'}",
+             f"🌍 Language: {LANG_CODES.get(st.get('lang') or '', st.get('lang')) if st.get('lang') else 'Auto'}"
+             f" · 🔊 Fallback voice: {fb}",
+             "",
+             "Tap a button to toggle. Details: /help"]
+    markup = {"inline_keyboard": [
+        [{"text": f"🧩 Stacking: {_st(st.get('stack_on'))}",
+          "callback_data": "vc_set_stack_off" if st.get("stack_on") else "vc_set_stack_on"}],
+        [{"text": f"🤖 Autofix: {_st(st.get('autofix'))}", "callback_data": "vc_set_autofix"},
+         {"text": f"🌍 Autotranslate: {_st(st.get('autotranslate'))}", "callback_data": "vc_set_autotranslate"}],
+        [{"text": f"⚙️ Quality: {cur_q} (next)", "callback_data": "vc_set_quality"},
+         {"text": f"🔊 Fallback: {fb}", "callback_data": "vc_set_fallback"}],
+    ]}
+    send(chat_id, "\n".join(lines), markup=markup)
+
+
+def cmd_test(chat_id, arg):
+    """A/B quality test: same line at balanced vs high steps, user picks winner."""
+    tokens = (arg or "").split()
+    name, text = None, ""
+    if tokens and valid_name(tokens[0]):
+        meta, wav, label, ref = resolve_voice(chat_id, valid_name(tokens[0]),
+                                              text=" ".join(tokens[1:]))
+        if wav is not None:
+            name, text = label, " ".join(tokens[1:])
+    if not name:
+        meta, wav, label, ref = resolve_voice(chat_id, None, text=" ".join(tokens))
+        text = " ".join(tokens)
+    if wav is None:
+        send(chat_id, "🎤 No voice to test — send a voice note first or /voices to pick one by name.")
+        return
+    sample = text or "Hello! This is a test of my cloned voice. The quick brown fox jumps over the lazy dog."
+    takes = {"a": {"quality": "balanced", "steps": 32, "guidance": 2.0},
+             "b": {"quality": "high", "steps": 48, "guidance": 2.5}}
+    update_setting(chat_id, last_test={"voice": label, "text": sample, "takes": takes})
+    send(chat_id, f"🎧 A/B test for `/{label}`" if label else "🎧 A/B test for the staged voice")
+    prons = effective_pronunciations(chat_id, label)
+    for letter in ("a", "b"):
+        p = effective_params(chat_id, label, meta)
+        p.update(takes[letter])
+        out = synthesize(sample, wav, ref_text=ref, params=p, pronunciations=prons)
+        with tempfile.TemporaryDirectory() as td:
+            ogg = wav_to_ogg(out, os.path.join(td, "take.ogg"))
+            send_voice(chat_id, ogg,
+                       caption=f"Take {letter.upper()} — {takes[letter]['quality']} ({takes[letter]['steps']} steps)",
+                       markup={"inline_keyboard": [[{
+                           "text": f"✅ Keep take {letter.upper()}",
+                           "callback_data": f"vc_test_{letter}"}]]})
+
+
 def dispatch_callback(cb):
     data = cb.get("data", "")
     chat_id = (cb.get("message") or {}).get("chat", {}).get("id", 0)
@@ -3126,6 +3902,136 @@ def dispatch_callback(cb):
             send(chat_id, "🗑 Discarded.")
         elif data.startswith("vc_script_"):
             send_script(chat_id, data[len("vc_script_"):])
+        elif data.startswith("vc_menu_"):
+            action = data[len("vc_menu_"):]
+            if action == "script":
+                send_script(chat_id, "")
+            elif action == "voices":
+                cmd_voices(chat_id)
+            elif action == "settings":
+                cmd_settings(chat_id)
+            elif action == "status":
+                cmd_status(chat_id)
+            else:
+                send(chat_id, HELP, markup=MAIN_MARKUP)
+        elif data.startswith("vc_set_"):
+            key = data[len("vc_set_"):]
+            st = chat_settings(chat_id)
+            if key == "stack_on":
+                _set_stacking(chat_id, True)
+            elif key == "stack_off":
+                _set_stacking(chat_id, False)
+            elif key == "autofix":
+                update_setting(chat_id, autofix=not st.get("autofix"))
+            elif key == "autotranslate":
+                if not st.get("autotranslate") and not st.get("lang"):
+                    send(chat_id, "🌍 Set your language first with /lang hi — then autotranslate can turn on.")
+                else:
+                    update_setting(chat_id, autotranslate=not st.get("autotranslate"))
+            elif key == "quality":
+                order = ["low", "balanced", "high"]
+                cur = order.index(st.get("quality", "balanced")) if st.get("quality", "balanced") in order else 1
+                update_setting(chat_id, quality=order[(cur + 1) % 3])
+            elif key == "fallback":
+                cur = st.get("fallback_voice", "am_onyx")
+                update_setting(chat_id, fallback_voice="off" if cur != "off" else "am_onyx")
+            cmd_settings(chat_id)
+        elif data.startswith("vc_style_"):
+            key = data[len("vc_style_"):]
+            instruct = STYLE_PRESETS.get(key)
+            if instruct:
+                update_setting(chat_id, style=instruct)
+                send(chat_id, f"🎭 Style set: *{key}* — future clones use it (/style off clears).")
+            else:
+                cmd_styles(chat_id)
+        elif data in ("vc_test_a", "vc_test_b"):
+            lt = chat_settings(chat_id).get("last_test") or {}
+            chosen = (lt.get("takes") or {}).get(data[-1])
+            if not chosen or not lt.get("voice"):
+                send(chat_id, "⌛ That A/B test expired — run /test <voice> again.")
+            else:
+                best = dict(chat_settings(chat_id).get("best") or {})
+                best[lt["voice"]] = chosen
+                update_setting(chat_id, best=best, last_test=None)
+                send(chat_id, f"✅ Take {data[-1].upper()} ({chosen.get('quality')}) saved as "
+                              f"the best settings for `/{lt['voice']}`.")
+        elif data.startswith("vc_clipdel_") or data.startswith("vc_clip_"):
+            is_del = data.startswith("vc_clipdel_")
+            rest = data[len("vc_clipdel_") if is_del else len("vc_clip_"):]
+            poolkey, _, idxs = rest.rpartition("_")
+            try:
+                idx = int(idxs)
+            except ValueError:
+                idx = 0
+            clips = load_pool(poolkey, chat_id)
+            if not (1 <= idx <= len(clips)):
+                send(chat_id, "⌛ That clip is gone — /pool to refresh.")
+            elif is_del:
+                delete_clip(poolkey, clips[idx - 1]["id"])
+                send(chat_id, f"🗑 Clip {idx} deleted from the pool.")
+                cmd_pool(chat_id, poolkey.split("__")[0])
+            else:
+                clip = clips[idx - 1]
+                with tempfile.TemporaryDirectory() as td:
+                    ogg = wav_to_ogg(clip["wav"], os.path.join(td, "clip.ogg"))
+                    send_voice(chat_id, ogg,
+                               caption=(clip["meta"].get("ref_text") or "")[:200] or None)
+        elif data.startswith("vc_voice_"):
+            vname = valid_name(data[len("vc_voice_"):])
+            entries = [e for e in voice_entries(chat_id) if e["name"] == vname] if vname else []
+            if not entries:
+                send(chat_id, "🎙 Voice not found — /voices to list.")
+            else:
+                lines = [f"🎙 */{vname}*", ""]
+                for e in entries:
+                    m = e["meta"]
+                    lines.append(f"• {LANG_CODES.get(e['lang'] or '', 'default')}: "
+                                 f"{e['dur']}s · {m.get('mode', 'clean')} mode"
+                                 + (f" · grade {m['grade']}" if m.get("grade") else ""))
+                lines.append("\nWhat next?")
+                send(chat_id, "\n".join(lines), markup=_voice_markup(vname))
+        elif data.startswith("vc_speak_"):
+            vname = valid_name(data[len("vc_speak_"):])
+            if vname and any(e["name"] == vname for e in voice_entries(chat_id)):
+                update_setting(chat_id, await_voice=vname)
+                send(chat_id, f"✏️ Send the text for `/{vname}` now (just the text).")
+            else:
+                send(chat_id, "🎙 Voice not found — /voices to list.")
+        elif data.startswith("vc_add_"):
+            vname = valid_name(data[len("vc_add_"):])
+            if not stacking_on(chat_id):
+                send(chat_id, "🧩 Stacking is OFF — /stackmode on first, then add clips.")
+            elif vname and any(e["name"] == vname for e in voice_entries(chat_id)):
+                lang = chat_settings(chat_id).get("lang")
+                update_setting(chat_id,
+                               collect={"pool": pool_key_for(vname, lang), "name": vname,
+                                        "lang": lang, "action": "add", "clip_ids": []},
+                               await_name=None)
+                send(chat_id, f"🧩 Send clips to stack onto `/{vname}`, then /done "
+                              "(or the ✅ Done button).")
+            else:
+                send(chat_id, "🎙 Voice not found — /voices to list.")
+        elif data.startswith("vc_retrain_"):
+            vname = valid_name(data[len("vc_retrain_"):])
+            if not vname:
+                send(chat_id, "🎙 Voice not found — /voices to list.")
+            elif stacking_on(chat_id):
+                update_setting(chat_id,
+                               collect={"pool": pool_key_for(vname), "name": vname,
+                                        "lang": None, "action": "retrain", "clip_ids": []},
+                               await_name=None)
+                send(chat_id, f"🧩 Stacking re-train for `/{vname}`: send clip(s), then /done.")
+            else:
+                update_setting(chat_id, retrain=vname, retrain_lang=None,
+                               collect=None, await_name=None)
+                send(chat_id, f"🎙 Send ONE new voice note now to re-train `/{vname}` "
+                              "(stacking OFF — /stackmode on to stack many).")
+        elif data.startswith("vc_pool_"):
+            cmd_pool(chat_id, data[len("vc_pool_"):])
+        elif data.startswith("vc_del_"):
+            vname = data[len("vc_del_"):]
+            cmd_forget(chat_id, vname)
+            cmd_voices(chat_id)
         elif data == "vc_like":
             st = chat_settings(chat_id)
             lc = st.get("last_clone") or {}
@@ -3191,7 +4097,13 @@ def dispatch(msg):
             log.warning("BLOCKED batch uid=%s", uid)
             return
         try:
-            handle_batch(msg, chat_id, caption=caption)
+            lowcap = caption.lower()
+            if lowcap.startswith("/audiobook"):
+                handle_audiobook(msg, chat_id, caption=caption)
+            elif lowcap.startswith("/narrate"):
+                handle_narrate(msg, chat_id, caption=caption)
+            else:
+                handle_batch(msg, chat_id, caption=caption)
         except Exception as e:
             log.exception("batch error")
             send(chat_id, f"⚠️ {err_text(e)}")
@@ -3212,7 +4124,7 @@ def dispatch(msg):
             if uid not in ALLOWED:
                 log.warning("BLOCKED cmd=%s uid=%s", cmd, uid)
                 return
-            send(chat_id, HELP)
+            send(chat_id, HELP, markup=MAIN_MARKUP)
             return
         if setup_phase or uid not in ALLOWED:
             log.warning("BLOCKED cmd=%s uid=%s", cmd, uid)
@@ -3382,6 +4294,27 @@ def dispatch(msg):
                 else:
                     do_clone(chat_id, last,
                              voice_name=chat_settings(chat_id).get("last_voice"))
+            elif cmd == "/audiobook":
+                if replied_txt:
+                    handle_audiobook(msg, chat_id, caption=text,
+                                     source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "🎧 Send a .txt file with caption /audiobook [voicename], "
+                                   "one paragraph per line (max 120 lines / 30k chars). "
+                                   "Progress saves per line — resend the same file to resume.")
+            elif cmd == "/narrate":
+                if replied_txt:
+                    handle_narrate(msg, chat_id, caption=text,
+                                   source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "🎬 Send a .txt script with caption /narrate [voicename], "
+                                   "one line per cut (max 30 lines) → narration.wav + lines.json zip.")
+            elif cmd == "/schedule":
+                cmd_schedule(chat_id, arg)
+            elif cmd == "/schedules":
+                cmd_schedules(chat_id)
+            elif cmd == "/cancelschedule":
+                cmd_cancelschedule(chat_id, arg)
             elif cmd == "/batch":
                 if replied_txt:
                     handle_batch(msg, chat_id, caption=text,
@@ -3389,6 +4322,12 @@ def dispatch(msg):
                 else:
                     send(chat_id, "📦 Send a .txt file with caption /batch [voicename], "
                                    "one line per voice note (max 10 lines).")
+            elif cmd == "/settings":
+                cmd_settings(chat_id)
+            elif cmd == "/styles":
+                cmd_styles(chat_id)
+            elif cmd == "/test":
+                cmd_test(chat_id, arg)
             elif cmd == "/status":
                 cmd_status(chat_id)
             elif cmd == "/jobs":
@@ -3448,6 +4387,11 @@ def dispatch(msg):
         return
     try:
         st = chat_settings(chat_id)
+        if st.get("await_voice"):
+            _vn = st["await_voice"]
+            update_setting(chat_id, await_voice=None)
+            do_clone(chat_id, text, voice_name=_vn)
+            return
         if st.get("await_name") and " " not in text:
             nm = valid_name(text)
             if nm:
@@ -3482,8 +4426,9 @@ def main():
             return
         try:
             maybe_process_queue()
+            maybe_process_schedules()
         except Exception as e:
-            log.warning("queue process check failed: %s", e)
+            log.warning("queue/schedule process check failed: %s", err_text(e))
         try:
             r = requests.get(f"{API}/getUpdates",
                              params={"offset": offset, "timeout": 50,

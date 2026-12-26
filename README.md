@@ -77,6 +77,27 @@ carried over as far as the model allows.
   for every clone (Pollinations, keyless, $0).
 - 👍/👎 buttons on every clone: 👍 saves those settings as best-for-that-voice,
   👎 auto-retries one quality notch clearer and learns from the retry.
+- 🎯 **Clarity self-check:** every clone is Whisper-transcribed and scored
+  against the intended text (caption shows `🎯 Clarity %`); below 85% it
+  auto-retries once at 48 steps/+0.5 guidance and keeps the better take.
+  Identical text+voice+params hits a sealed result cache (`state/cache/`,
+  20 entries) — zero GPU cost for repeats.
+- 🎬 **A/B test** `/test <voice>`: balanced vs high takes of the same line,
+  tap ✅ Keep on the winner — saved as that voice's best settings.
+- 📝 **Script diff:** doctor report lists missed/changed words vs the script.
+- 🎛️ **Inline directives:** `[whisper]…[/whisper]`, `<excited>…</excited>`,
+  `[pause 1s]` parsed per chunk (style + real inserted silence).
+  Roman Tamil/Telugu get the same native-script transliteration as Hinglish.
+- 🧭 **Button UX:** `/start` main menu, `/settings` tap-toggles (stacking,
+  autofix, autotranslate, quality cycle, fallback), `/styles` one-tap
+  delivery presets, `/voices` → tap a voice → Speak/Add/Retrain/Pool/Delete
+  buttons, `/pool` clip Listen/Delete buttons, chunk progress edits.
+- 🎧 `/audiobook` (txt caption → one MP3, per-line progress saved, resend
+  same file resumes), 🎬 `/narrate` (txt script → `narration.wav` +
+  `lines.json` in faceless-shorts format, lead 0.45/gap 0.3/outro 0.9),
+  ⏰ `/schedule daily 9:00 voice1 <text>` timed clones (IST, persisted).
+- ⚡ Quota queue now dispatches the CPU OmniVoice workflow *immediately*
+  on enqueue (not next slice).
 - 🔄 `/restart` cleanly restarts the bot process (settings/state already
   sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
   stacking toggle described above.
@@ -254,7 +275,10 @@ BOT BEHAVIOUR
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
   /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
-  /fallback [voice|off]
+  /fallback [voice|off] /settings /styles /test [voice] [text]
+  /audiobook [voice] (txt caption) /narrate [voice] (txt caption)
+  /schedule <in 2h|daily 9:00|today 21:30|tomorrow 8am> <voice|-> <text>
+  /schedules /cancelschedule <id>
   /history /redo <n> /repeat /batch (caption on .txt file)
 - Voice intake: voice note, audio file/document, or replying to one with text.
   File+caption clones the caption immediately. After staging, send inline
@@ -302,6 +326,43 @@ BOT BEHAVIOUR
   with /autotranslate on and /lang <code> set, any text detected in another
   language is translated to the locked language first. /lang lock otherwise
   only routes (does not translate).
+- Inline directives: [style]...[/style], <style>...</style> set per-chunk
+  instruct; [pause Ns] inserts real silence (0.1-3s) at that point. Parse
+  BEFORE language segmentation/normalization. Unknown long bracket text stays literal.
+- Clone result cache: key=sha256(chat+text+sha256(refwav)+ref_text+params+
+  pronunciations), sealed wav in state/cache/<key>.enc, prune oldest >20.
+  Identical repeats cost zero engine calls.
+- Clarity self-check (recorded clones only): Whisper-transcribe the OUTPUT,
+  score vs intended spoken text (unicode word match). <85% -> ONE retry at
+  48 steps, guidance+0.5 (cap 3.5), keep better take, caption voice note
+  "🎯 Clarity N%". Skip when scripts mismatch (native expected vs Latin heard).
+- Progress: long texts (>700 chars) get a progress message edited per chunk
+  via editMessageText ("chunk n/N"), deleted on success/failure.
+- Button UX: send() returns first message_id. /start,/help carry MAIN_MARKUP
+  (menu callbacks vc_menu_*). /settings = toggle menu (vc_set_stack_on/off,
+  autofix, autotranslate, quality cycle, fallback toggle; stacking off goes
+  through the same session-cancelling helper as /stackmode off). /styles =
+  preset instruct strings (narrator/whisper/excited/news/story/calm/funny/
+  serious, vc_style_*). /voices rows are buttons vc_voice_<name> -> profile
+  with vc_speak_ (sets await_voice; next plain text clones with it),
+  vc_add_ (stack session), vc_retrain_ (stack or legacy single by stack_on),
+  vc_pool_, vc_del_. /pool rows have vc_clip_<pool>_<i> listen (send clip
+  ogg) and vc_clipdel_<pool>_<i> delete buttons.
+- /test [voice] [text]: synthesize same line balanced(32/2.0) vs high
+  (48/2.5) takes with keep-buttons (vc_test_a/b); winner saved into best[].
+- /audiobook (txt caption or reply): <=120 lines/30k chars, per-line progress
+  {hash,index,voice,total} in settings (resend same file resumes), final
+  concat -> MP3 (libmp3lame; note spelling!) as document, progress cleared.
+- /narrate (txt caption or reply): <=30 lines, concat with lead 0.45s/gap
+  0.3s/outro 0.9s silences, zip narration.wav + lines.json
+  {duration,voice,speed,lines[{i,text,start,end}]} matching faceless-shorts.
+- /schedule: IST-fixed parser (in 30m|2h|1d, daily|today|tomorrow HH:MM|9am),
+  <=10/chat, persisted in settings; poll loop starts ONE due schedule in
+  pool worker, reschedules/removes BEFORE cloning (daily +86400 until
+  future), delivers clone + notice. /schedules list, /cancelschedule <idsuffix>.
+- Stack pitch guard: analyze_wav also computes zcr_median (median zero-
+  crossing-rate Hz over speech windows); stacked clips whose pitch proxy
+  differs >45% from pool median get a "different speaker?" warning (clip kept).
 - Punctuation/prosody rules (all languages): protect abbreviations, initials
   and decimals with placeholders; em/en dashes, colons, semicolons, brackets
   and ellipses become comma pauses; quotes stripped; numeric ranges
@@ -360,7 +421,18 @@ TESTING (before deploying, all must pass)
    /sayas style reaches Space payload -> /batch returns zip with N oggs ->
    /stack 2 clips -> /done trains composite (pool count = 2, preview sent)
    -> /add + 1 clip + /done retrains (pool = 3) -> /pool lists clips
-   -> /cancelstack after a clip leaves pool count unchanged.
+   -> /cancelstack after a clip leaves pool count unchanged
+   -> directives [whisper]/[pause] reach Space instruct/silence ->
+   clarity<85 auto-retries at 48 steps keeping better take ->
+   identical repeat clone hits cache (0 Space calls) ->
+   /styles + vc_style_* sets style, /settings toggles work,
+   /test sends 2 takes and vc_test_b saves high as best ->
+   voice buttons vc_voice_/vc_speak_ clone via await_voice ->
+   pool clip listen/delete buttons work ->
+   /audiobook resume caption "2–2 of 2", /narrate zip lines.json timings
+   start at 0.45s -> /schedule in-1m runs once and vanishes,
+   daily reschedules future -> quota error enqueues AND dispatches
+   cpu-fallback immediately (mock records job id).
 4. Language checks: Hindi/Telugu/Tamil/English sentences detect correctly;
    synthesize of mixed EN+HI text calls Space with English then Hindi labels.
 
