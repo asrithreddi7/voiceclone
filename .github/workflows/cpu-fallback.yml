@@ -1,0 +1,59 @@
+name: cpu-fallback
+
+# Dispatched by bot.py when a queued clone keeps hitting HF GPU quota.
+# Runs OmniVoice on the runner CPU (no HF GPU quota involved), delivers the
+# voice note, deletes the sealed job file and pushes the deletion.
+# NOTE: new Gradio Spaces on HF now require PRO (402 on cpu-basic too), which
+# is why the CPU fallback lives in Actions instead of a second Space.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Sealed job id (state/jobs/<job_id>.enc)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cpu-fallback-run
+  cancel-in-progress: false
+
+jobs:
+  clone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-cpu.txt
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Vendor OmniVoice package
+        run: |
+          rm -rf /tmp/omnivendor
+          git clone --depth 1 -q https://huggingface.co/spaces/k2-fsa/OmniVoice /tmp/omnivendor
+          rm -rf /tmp/omnivendor/.git
+      - name: Install deps (CPU torch)
+        run: pip install -r requirements.txt -r requirements-cpu.txt
+      - name: Cache OmniVoice model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: omnivoice-cpu-v1
+          restore-keys: omnivoice-cpu-
+      - name: Run CPU clone for job
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_PRIVATE_KEY: ${{ secrets.STATE_PRIVATE_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          OMNIVENDOR: /tmp/omnivendor
+        run: python cpu_clone.py "$JOB_ID"

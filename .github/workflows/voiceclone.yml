@@ -45,6 +45,7 @@ jobs:
           ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           STATE_PRIVATE_KEY: ${{ secrets.STATE_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
           RUN_SECS: "290"
         run: python bot.py
       - name: Persist sealed state

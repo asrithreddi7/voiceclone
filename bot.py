@@ -1817,6 +1817,7 @@ def _run_job(jid):
                 _reschedule_job(jid, meta, wav, attempts, delay, e)
                 log.info("job %s quota-busy, retry in %ss (attempt %s)",
                          jid[-6:], delay, attempts)
+                _dispatch_cpu_fallback(jid)   # HF-free CPU clone attempt in parallel
             elif attempts >= 3:
                 delete_job(jid)
                 send(chat_id, f"❌ Queued clone failed after retries: {err_text(e)}\n"
@@ -1842,6 +1843,26 @@ def maybe_process_queue():
         return
     _JOB_RUNNING["on"] = True
     pool.submit(_run_job, due[0]["_id"])
+
+
+def _dispatch_cpu_fallback(jid):
+    """Ask the cpu-fallback workflow to clone this job on runner CPU (no HF GPU)."""
+    token = os.environ.get("GH_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not token or not repo:
+        log.info("cpu fallback dispatch skipped (no GH token/repo in env)")
+        return False
+    try:
+        r = requests.post(
+            f"https://api.github.com/repos/{repo}/actions/workflows/cpu-fallback.yml/dispatches",
+            headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github+json"},
+            json={"ref": "main", "inputs": {"job_id": jid}}, timeout=30)
+        log.info("cpu fallback dispatched for job %s: HTTP %s", jid[-6:], r.status_code)
+        return r.status_code in (200, 204)
+    except Exception as e:
+        log.warning("cpu fallback dispatch failed: %s", e)
+        return False
 
 
 def cmd_jobs(chat_id):
