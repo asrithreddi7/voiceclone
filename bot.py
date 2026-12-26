@@ -101,7 +101,7 @@ TEXT_MAX = 4000          # per clone request (auto-chunked)
 CHUNK_MAX = 600
 BATCH_MAX_LINES = 10
 SR = 24000
-VERSION = "8.0.0"
+VERSION = "9.0.0"
 
 AI_URL = "https://text.pollinations.ai/openai"
 
@@ -116,7 +116,8 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "settings", "test", "audiobook", "narrate", "schedule",
             "schedules", "cancelschedule", "storage", "gpu", "engine", "ai",
             "chatmode", "coach", "costconfirm", "export", "import", "backup",
-            "restore", "fromlink", "activity", "onboard", "wizard"}
+            "restore", "fromlink", "activity", "onboard", "wizard", "dub",
+            "transcribe", "report", "autobackup", "whatsnew", "relang"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -524,6 +525,13 @@ Your speaking pace & pauses are measured and matched automatically.
 • `/export <voice>` / `/import` — sealed voice bundle out/in ·
   `/backup` / send zip `/restore` — full sealed-state backup out/in
 • `/activity` — recent bot actions (you + AI) audit log
+• `/dub` — caption a video/audio file: re-speak every line in a saved
+  voice at the original timings, file back
+• `/transcribe` — caption/reply any audio/video/link: transcript
+  (+ `summary` / `translate <code>` options)
+• `/report` — weekly stats (or `/report on` for Mondays 9am IST) ·
+  `/autobackup on` — sealed backup zip weekly · `/whatsnew` — changelog
+• `/relang <code>` — re-listen to your latest clip in that language
 • `/jobs` — clones waiting for engine quota (auto-retry) ·
   `/canceljob <id>` cancels one
 • `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
@@ -958,7 +966,8 @@ def aggregate_clips(clips, target_secs=30.0):
     return wav, _combined_meta(clips, _wav_duration(wav))
 
 
-_WHISPER = {"model": None}
+_WHISPER = {"model": None}          # legacy base singleton (kept for compat)
+_WHISPER_MODELS = {}
 _WHISPER_LOCK = threading.Lock()
 
 
@@ -978,15 +987,32 @@ _WHISPER_PROMPTS = {
 }
 
 
-def _whisper_model():
+def _whisper_model(size="base"):
     with _WHISPER_LOCK:
-        if _WHISPER["model"] is None:
+        if size not in _WHISPER_MODELS:
             from faster_whisper import WhisperModel
-            _WHISPER["model"] = WhisperModel("base", device="cpu", compute_type="int8")
-        return _WHISPER["model"]
+            _WHISPER_MODELS[size] = WhisperModel(size, device="cpu", compute_type="int8")
+            if size == "base":
+                _WHISPER["model"] = _WHISPER_MODELS[size]
+        return _WHISPER_MODELS[size]
 
 
-def transcribe_audio_full(wav_bytes, hint_code=None, force_code=None):
+def _arr16(wav_bytes):
+    """Decoded 16 kHz float32 waveform for Whisper (stdlib wave + numpy), or None."""
+    import numpy as np
+    samples, params = _samples(wav_bytes)
+    if samples is None or not len(samples):
+        return None
+    arr = np.asarray(samples, dtype=np.float32) / 32768.0
+    sr = params.framerate
+    if sr != 16000:
+        n_out = max(1, int(len(arr) * 16000 / sr))
+        arr = np.interp(np.linspace(0, len(arr) - 1, n_out),
+                        np.arange(len(arr)), arr).astype(np.float32)
+    return arr
+
+
+def transcribe_audio_full(wav_bytes, hint_code=None, force_code=None, model_size="base"):
     """One Whisper pass -> {text, language, probability}.
 
     Feeds the model a decoded 16 kHz float waveform (stdlib wave + numpy)
@@ -996,17 +1022,10 @@ def transcribe_audio_full(wav_bytes, hint_code=None, force_code=None):
     """
     empty = {"text": "", "language": None, "probability": None}
     try:
-        import numpy as np
-        samples, params = _samples(wav_bytes)
-        if samples is None or not len(samples):
+        arr = _arr16(wav_bytes)
+        if arr is None:
             return empty
-        arr = np.asarray(samples, dtype=np.float32) / 32768.0
-        sr = params.framerate
-        if sr != 16000:
-            n_out = max(1, int(len(arr) * 16000 / sr))
-            arr = np.interp(np.linspace(0, len(arr) - 1, n_out),
-                            np.arange(len(arr)), arr).astype(np.float32)
-        model = _whisper_model()
+        model = _whisper_model(model_size)
         lang = force_code or (hint_code if hint_code in LANG_CODES else None)
         try:
             segs, info = model.transcribe(
@@ -1027,6 +1046,23 @@ def transcribe_audio_full(wav_bytes, hint_code=None, force_code=None):
 
 def transcribe_audio(wav_bytes, hint_code=None):
     return transcribe_audio_full(wav_bytes, hint_code=hint_code)["text"]
+
+
+def transcribe_segments(wav_bytes, hint_code=None, model_size="base"):
+    """-> ([{start,end,text}], language_code) for dubbing timelines."""
+    try:
+        arr = _arr16(wav_bytes)
+        if arr is None:
+            return [], None
+        model = _whisper_model(model_size)
+        lang = hint_code if hint_code in LANG_CODES else None
+        segs, info = model.transcribe(arr, beam_size=1, vad_filter=True, language=lang)
+        out = [{"start": float(s.start), "end": float(s.end),
+                "text": s.text.strip()} for s in segs if s.text.strip()]
+        return out, getattr(info, "language", None)
+    except Exception as e:
+        log.warning("segment transcription unavailable: %s", err_text(e))
+        return [], None
 
 
 def _script_match(expected, heard):
@@ -1140,6 +1176,25 @@ def prep_reference(raw, expected_text=None, mode="clean", hint_lang_code=None):
                 transcript = res2["text"]
                 w_lang, w_prob = res2.get("language"), res2.get("probability")
                 script_code = dominant_lang_code(transcript)
+        # Heavy-model escalation: any doubt (no transcript, low confidence,
+        # script/hint disagreement) -> re-listen with Whisper 'small'.
+        uncertain = (not transcript or candidate is not None
+                     or (w_prob is not None and w_prob < 0.75)
+                     or (script_code and w_lang and script_code != w_lang))
+        model_used = "base"
+        if uncertain:
+            esc_code = (candidate or hint_lang_code
+                        or (script_code if script_code != "en" else None) or w_lang)
+            if esc_code == "auto":
+                esc_code = None
+            res3 = transcribe_audio_full(selected, force_code=esc_code,
+                                         model_size="small")
+            if res3["text"] and (not transcript
+                                 or len(res3["text"]) >= 0.6 * len(transcript)):
+                transcript = res3["text"]
+                w_lang, w_prob = res3.get("language"), res3.get("probability")
+                script_code = dominant_lang_code(transcript)
+                model_used = "small"
         if hint_lang_code and hint_lang_code != "auto":
             lang_code = hint_lang_code
         elif script_code and script_code != "en":
@@ -1161,6 +1216,7 @@ def prep_reference(raw, expected_text=None, mode="clean", hint_lang_code=None):
                   "dur": round(dur, 1), "mode": mode, "timing": timing,
                   "lang_code": lang_code,
                   "whisper_lang": w_lang, "whisper_prob": w_prob,
+                  "whisper_model": model_used, "uncertain": uncertain,
                   "detected_lang": (LANG_CODES.get(lang_code)
                                     or (detect_language(transcript) if transcript else None))}
         return selected, round(dur, 1), report
@@ -1761,7 +1817,7 @@ def space_upload(wav_bytes, name="ref.wav"):
 
 
 def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
-                ref_text="", language="Auto", retries=3):
+                ref_text="", language="Auto", retries=3, duration=None):
     """12-input studio contract — must match voicestudio-space/app.py + voice.py."""
     auth = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
     last = None
@@ -1770,7 +1826,7 @@ def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
     for attempt in range(retries):
         body = json.dumps({"data": [text, language or "Auto", fd, ref_text or "", instruct or "",
                                     steps_eff, float(guidance), True, float(speed),
-                                    None, True, True]}).encode()
+                                    (float(duration) if duration else None), True, True]}).encode()
         try:
             r = requests.post(SPACE + "/gradio_api/call/studio", data=body,
                               headers={**auth, "Content-Type": "application/json"}, timeout=60)
@@ -2059,7 +2115,11 @@ def cmd_jobs(chat_id):
                      f"{(j.get('text') or '')[:70]}\n"
                      f"  attempts {j.get('attempts', 0)} · next try ~{wait} min · "
                      f"cancel: /canceljob {j['_id'][-6:]}")
-    send(chat_id, "\n".join(lines))
+    rows = [[{"text": f"🖥 CPU now {j['_id'][-6:]}", "callback_data": f"vc_cpujob_{j['_id']}"},
+             {"text": "🗑 Cancel", "callback_data": f"vc_jobcancel_{j['_id']}"}]
+            for j in jobs]
+    send(chat_id, "\n".join(lines) + "\n\nTap 🖥 to run one on CPU right now:",
+         markup={"inline_keyboard": rows})
 
 
 def cmd_canceljob(chat_id, arg):
@@ -2374,6 +2434,20 @@ LINK_MARKUP = {"inline_keyboard": [[
     {"text": "✅ I have rights — download & train", "callback_data": "vc_link_yes"},
     {"text": "🛑 Cancel", "callback_data": "vc_link_no"},
 ]]}
+LANG_CONFIRM_MARKUP = {"inline_keyboard": [
+    [{"text": "✅ Language correct", "callback_data": "vc_langok"}],
+    [{"text": "🇬🇧 English", "callback_data": "vc_lang_en"},
+     {"text": "🇮🇳 Hindi", "callback_data": "vc_lang_hi"},
+     {"text": "తెలుగు", "callback_data": "vc_lang_te"}],
+    [{"text": "தமிழ்", "callback_data": "vc_lang_ta"},
+     {"text": "ಕನ್ನಡ", "callback_data": "vc_lang_kn"},
+     {"text": "മലയാളം", "callback_data": "vc_lang_ml"}],
+    [{"text": "বাংলা", "callback_data": "vc_lang_bn"},
+     {"text": "ગુજરાતી", "callback_data": "vc_lang_gu"},
+     {"text": "मराठी", "callback_data": "vc_lang_mr"}],
+    [{"text": "ਪੰਜਾਬੀ", "callback_data": "vc_lang_pa"},
+     {"text": "اردو", "callback_data": "vc_lang_ur"}],
+]}
 
 
 def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
@@ -2446,6 +2520,7 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
     _drop_progress()
 
     caption = f"🎯 Clarity {clarity}%" if clarity is not None else None
+    _suggest_retrain = None
     with tempfile.TemporaryDirectory() as td:
         ogg = wav_to_ogg(out, os.path.join(td, "out.ogg"))
         send_voice(chat_id, ogg, feedback=record and feedback, caption=caption)
@@ -2479,6 +2554,21 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
                 _best[_vkey] = {k: v for k, v in used.items() if k != "clarity"}
                 _upd["best"] = _best
                 log.info("auto-best params saved for %s (clarity>=95 x%d)", _vkey, len(_same))
+        # language-mismatch retrain suggestion: cloning in a language the
+        # voice wasn't trained in (accent suffers) -> after 2x, suggest variant
+        if voice_name and voice_meta:
+            _vl = voice_meta.get("lang")
+            _dl = dominant_lang_code(text)
+            if _vl and _dl and _vl != _dl:
+                _counts = dict(st.get("lang_mismatch") or {})
+                _seen = dict(st.get("lang_mismatch_suggested") or {})
+                _k = f"{voice_name}:{_vl}->{_dl}"
+                _counts[_k] = int(_counts.get(_k, 0)) + 1
+                _upd["lang_mismatch"] = _counts
+                if _counts[_k] >= 2 and _k not in _seen:
+                    _seen[_k] = int(time.time())
+                    _upd["lang_mismatch_suggested"] = _seen
+                    _suggest_retrain = (voice_name, _dl)
         update_setting(chat_id, **_upd)
         _log_activity(chat_id, actor, "clone",
                       f"{voice_name or 'staged'} voice clarity={clarity}%")
@@ -2487,6 +2577,13 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
             update_setting(chat_id, onboarding=dict(_onb, step=4, done=True))
             send(chat_id, "🎉 *Setup complete!* Your voice is ready.\n"
                           "Use the menu buttons below — /start shows everything.")
+    if _suggest_retrain:
+        _sv, _dl = _suggest_retrain
+        _dl_label = LANG_CODES.get(_dl, _dl)
+        send(chat_id, f"💡 You've cloned `/{_sv}` with {_dl_label} text a few times — "
+                      f"train a {_dl} variant for a better accent match:\n"
+                      f"/retrain {_sv} {_dl} then send a {_dl_label} clip "
+                      f"(or /script {_dl} for a text to read).")
     log.info("cloned %d chars -> chat %s (clarity=%s cache=%s)",
              len(text), chat_id, clarity, from_cache)
     return params
@@ -2683,8 +2780,13 @@ def save_named(chat_id, name, lang_token=None, actor="you"):
                                   timing=meta.get("timing"))
     # move the stacked clips into this voice's own pool (future /add appends here)
     target_pool = pool_key_for(name, lang_code)
+    _idmap = {}
     for clip in load_pending_pool(chat_id):
-        save_clip(target_pool, clip["wav"], clip["meta"])
+        _idmap[clip["id"]] = save_clip(target_pool, clip["wav"], clip["meta"])
+    _pl = chat_settings(chat_id).get("pending_lang") or {}
+    if _pl.get("pool") == "pending" and _pl.get("cid") in _idmap:
+        update_setting(chat_id, pending_lang=dict(_pl, pool=target_pool,
+                                                  cid=_idmap[_pl["cid"]]))
     clear_pending()
     update_setting(chat_id, await_name=None, collect=None, train_mode=None,
                    last_voice=name)
@@ -2975,8 +3077,13 @@ def format_report(report):
         if report.get("whisper_lang") == report["lang_code"] and report.get("whisper_prob") is not None:
             conf = f" (Whisper {round(report['whisper_prob'] * 100)}%)"
         lines.append(f"🌍 Language: {label}{conf}")
-        if report.get("whisper_prob") is not None and report["whisper_prob"] < 0.75:
-            lines.append("• Not fully sure — if wrong, set /lang <code> before re-sending the clip.")
+        if report.get("whisper_model") == "small":
+            lines.append("• Re-checked with heavy Whisper (small model).")
+        if report.get("uncertain") or (report.get("whisper_prob") is not None
+                                        and report["whisper_prob"] < 0.9):
+            lines.append("• Not fully sure — tap the language buttons below "
+                         "or tell me the language (/relang hi) and I'll re-listen "
+                         "in that language.")
     elif report.get("detected_lang") and report["detected_lang"] not in ("English", "Auto"):
         lines.append(f"🌍 Heard language: {report['detected_lang']}")
     if report.get("transcript"):
@@ -3064,6 +3171,17 @@ def _ingest_audio_bytes(chat_id, raw, caption=None):
         update_setting(chat_id, onboarding=dict(_onb, step=3))
         send(chat_id, "🎓 Step 3 of 4: tap 💾 Save as voice (or name it) "
                       "to finish training your voice.")
+    if report.get("uncertain"):
+        update_setting(chat_id, pending_lang={"pool": pool, "cid": cid,
+                                              "code": report.get("lang_code")})
+        _lbl = LANG_CODES.get(report.get("lang_code") or "",
+                              report.get("lang_code") or "a language")
+        _prob = report.get("whisper_prob")
+        _conf = f" (Whisper {round(_prob * 100)}%)" if _prob is not None else ""
+        send(chat_id, f"🌍 Language check: I detected *{_lbl}*{_conf}.\n"
+                      "Correct? Tap ✅ below — or tap the actual language "
+                      "and I'll re-listen to this clip in that language.",
+             markup=LANG_CONFIRM_MARKUP)
 
     clips_now = (load_pending_pool(chat_id) if pool == "pending"
                  else load_pool(pool, chat_id))
@@ -3617,6 +3735,70 @@ def cmd_activity(chat_id):
     send(chat_id, "\n".join(lines))
 
 
+def _relang_clip(chat_id, code, pool, cid):
+    """Re-transcribe one clip forced into `code` with the heavy Whisper model."""
+    clips = (load_pending_pool(chat_id) if not pool or pool == "pending"
+             else load_pool(pool, chat_id))
+    if not clips:
+        send(chat_id, "🎤 No clip to re-listen to — send a voice note first.")
+        return False
+    clip = next((c for c in clips if c["id"] == cid), clips[-1])
+    wav = clip["wav"]
+    old = dict(clip["meta"])
+    res = transcribe_audio_full(wav, force_code=code, model_size="small")
+    text = res.get("text") or ""
+    meta = dict(old, lang=code)
+    if text and (not old.get("ref_text")
+                 or len(text) >= 0.5 * len(old.get("ref_text") or "")):
+        meta["ref_text"] = text
+    timing = dict(old.get("timing") or {})
+    words = len((meta.get("ref_text") or "").split())
+    if words:
+        _dur = float(meta.get("dur") or _wav_duration(wav) or 1.0)
+        _wps = words / max(_dur, 0.1)
+        timing.update({"words": words, "wps": round(_wps, 2),
+                       "pace_speed": round(min(1.25, max(0.85, _wps / 2.5)), 2)})
+        meta["timing"] = timing
+    save_clip(pool or "pending", wav, meta, cid=clip["id"])
+    update_setting(chat_id, pending_lang=None)
+    label = LANG_CODES.get(code, code)
+    send(chat_id, f"🌍 Re-listened in *{label}* (heavy Whisper):\n"
+                  f"“{(meta.get('ref_text') or '')[:200]}”\n"
+                  f"This clip is now tagged {label} for cloning.")
+    _log_activity(chat_id, "you", "relang", f"{clip['id'][-6:]}->{code}")
+    return True
+
+
+def cmd_relang(chat_id, arg):
+    token = (arg or "").split()[0] if (arg or "").split() else ""
+    code = parse_lang_token(token)
+    if not code or code == "auto":
+        send(chat_id, "Usage: /relang <code> — re-listen to your latest clip in that "
+                      "language, e.g. /relang hi · /relang te · /relang ta")
+        return
+    pl = chat_settings(chat_id).get("pending_lang") or {}
+    if pl.get("pool") and pl.get("cid"):
+        _relang_clip(chat_id, code, pl["pool"], pl["cid"])
+        return
+    pools = []
+    coll = _active_collect(chat_id)
+    if coll.get("pool"):
+        pools.append(coll["pool"])
+    pools.append("pending")
+    last = chat_settings(chat_id).get("last_voice")
+    if last:
+        pools.append(pool_key_for(last))
+        for e in voice_entries(chat_id):
+            if e["name"] == last and e["lang"]:
+                pools.append(pool_key_for(last, e["lang"]))
+    for p in dict.fromkeys(pools):
+        clips = load_pending_pool(chat_id) if p == "pending" else load_pool(p, chat_id)
+        if clips:
+            _relang_clip(chat_id, code, p, clips[-1]["id"])
+            return
+    send(chat_id, "🎤 No clip to re-listen to yet — send a voice note first.")
+
+
 def cmd_export(chat_id, arg):
     name = valid_name((arg or "").split()[0]) if (arg or "").split() else None
     if not name:
@@ -3715,6 +3897,7 @@ def cmd_backup(chat_id):
         send_document(chat_id, zp,
                       caption=f"💾 VoiceClone sealed-state backup ({count} files, "
                               f"{_fmt_size(total)}). Restore: send this zip with /restore.")
+    update_setting(chat_id, last_backup_ts=time.time())
 
 
 def handle_restore(msg, chat_id, source_msg=None):
@@ -3824,6 +4007,276 @@ def _process_link(chat_id, url, name=None, lang=None):
         save_named(chat_id, name, lang)
     else:
         _ingest_audio_bytes(chat_id, raw)
+
+
+def _dub_attachment(m):
+    if not m:
+        return None
+    if m.get("video"):
+        return m["video"]
+    att = audio_attachment(m)
+    if att:
+        return att
+    doc = m.get("document") or {}
+    mime = doc.get("mime_type") or ""
+    fname = (doc.get("file_name") or "").lower()
+    if mime.startswith("video/") or fname.endswith((".mp4", ".mov", ".mkv", ".webm", ".avi")):
+        return doc
+    return None
+
+
+def _src_path(td, raw):
+    src = os.path.join(td, "src")
+    if raw[:4] == b"RIFF":
+        src += ".wav"
+    elif raw[:4] == b"fLaC":
+        src += ".flac"
+    elif raw[4:8] == b"ftyp":
+        src += ".mp4"
+    elif raw[:3] == b"ID3" or raw[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        src += ".mp3"
+    elif raw[:4] == b"OggS":
+        src += ".ogg"
+    else:
+        src += ".bin"
+    return src
+
+
+def _to_wav24(raw):
+    with tempfile.TemporaryDirectory() as td:
+        src = _src_path(td, raw)
+        open(src, "wb").write(raw)
+        out = os.path.join(td, "out.wav")
+        _ffmpeg(["-i", src, "-ac", "1", "-ar", str(SR), "-f", "wav", out], timeout=600)
+        return open(out, "rb").read()
+
+
+def handle_dub(msg, chat_id, caption="", source_msg=None):
+    """Video/audio file (caption /dub [voice]) or reply /dub [voice]:
+    transcribe segments with timings, re-speak each in the target voice
+    at its original duration, reassemble on the original timeline."""
+    srcmsg = source_msg or msg
+    att = _dub_attachment(srcmsg)
+    if not att or not att.get("file_id"):
+        send(chat_id, "🎬 Usage: send a video/audio file with caption /dub [voicename], "
+                      "or reply to one with /dub [voicename]. "
+                      "Only dub content you own or are licensed to use.")
+        return
+    tokens = (caption or "").split()
+    voice_name = None
+    if len(tokens) > 1:
+        voice_name = valid_name(tokens[1])
+        if not voice_name:
+            send(chat_id, "❌ Bad voice name. /voices to list.")
+            return
+    is_video = bool(srcmsg.get("video")) or (att.get("mime_type") or "").startswith("video/") or \
+        (att.get("file_name") or "").lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".avi"))
+    send(chat_id, "🎬 Dubbing: downloading + transcribing with timings…")
+    raw = download_tg(att["file_id"])
+    with tempfile.TemporaryDirectory() as td:
+        src = _src_path(td, raw)
+        open(src, "wb").write(raw)
+        swav_p = os.path.join(td, "extracted.wav")
+        _ffmpeg(["-i", src, "-ac", "1", "-ar", str(SR), "-f", "wav", swav_p], timeout=600)
+        src_wav = open(swav_p, "rb").read()
+        segs, _dlang = transcribe_segments(src_wav, hint_code=chat_settings(chat_id).get("lang"),
+                                           model_size="small")
+        if not segs:
+            send(chat_id, "❌ No speech found in that file.")
+            return
+        if segs[-1]["end"] > 600:
+            send(chat_id, "❌ Audio longer than 10 minutes — dub a shorter clip.")
+            return
+        note = ""
+        if len(segs) > 60:
+            segs = segs[:60]
+            note = " (first 60 lines)"
+        meta, ref_wav, label, ref_text = resolve_voice(
+            chat_id, voice_name, text=segs[0]["text"] if segs else "")
+        if ref_wav is None:
+            send(chat_id, "🎤 No voice to dub with — send a voice note first or name a saved voice.")
+            return
+        params, prons = _file_params(chat_id, meta, label)
+        preset = QUALITY_PRESETS.get(params.get("quality", "balanced"),
+                                     QUALITY_PRESETS["balanced"])
+        fd = space_upload(ref_wav)
+        send(chat_id, f"🎬 Dubbing {len(segs)} line(s) into {label or 'staged voice'}{note}…")
+        samples = array("h")
+        for si, seg in enumerate(segs):
+            seg_dur = max(0.3, seg["end"] - seg["start"])
+            outs = []
+            for lab, body, style in _normalized_segments(seg["text"], params, prons):
+                if lab == "__pause__":
+                    outs.append(_silence_like(ref_wav, float(body)))
+                    continue
+                chunks = split_chunks(body)
+                for ch in chunks:
+                    outs.append(space_clone(
+                        ch, fd, speed=params.get("speed", 1.0),
+                        steps=params.get("steps", preset["steps"]),
+                        guidance=params.get("guidance", preset["guidance"]),
+                        instruct=style or params.get("style", ""), ref_text=ref_text,
+                        language=lab, duration=round(seg_dur / max(1, len(chunks)), 2)))
+            seg_samples, _p = _samples(concat_wavs(outs))
+            if seg_samples is None:
+                continue
+            target = int(seg["start"] * SR)
+            if len(samples) < target:
+                samples.extend(array("h", [0]) * (target - len(samples)))
+            samples.extend(seg_samples)
+            if (si + 1) % 10 == 0 and si + 1 < len(segs):
+                send(chat_id, f"🎬 …dubbed {si + 1}/{len(segs)} lines")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(SR)
+            wf.writeframes(samples.tobytes())
+        dubbed = buf.getvalue()
+        if is_video:
+            dwav = os.path.join(td, "dubbed.wav")
+            open(dwav, "wb").write(dubbed)
+            outp = os.path.join(td, "dubbed.mp4")
+            _ffmpeg(["-i", src, "-i", dwav, "-map", "0:v:0", "-map", "1:a:0",
+                     "-c:v", "copy", "-c:a", "aac", "-shortest", outp], timeout=600)
+            send_document(chat_id, outp, caption=f"🎬 Dubbed ({len(segs)} lines{note})")
+        else:
+            ogg = wav_to_ogg(dubbed, os.path.join(td, "dubbed.ogg"))
+            send_document(chat_id, ogg, caption=f"🎬 Dubbed audio ({len(segs)} lines{note})")
+    _log_activity(chat_id, "you", "dub", f"{label or 'staged'} x{len(segs)}")
+
+
+def handle_transcribe(msg, chat_id, arg_text="", source_msg=None):
+    """Any voice/audio/video (or a link message) -> transcript [+ summary/translate]."""
+    srcmsg = source_msg or msg
+    att = _dub_attachment(srcmsg)
+    raw = None
+    if att and att.get("file_id"):
+        raw = download_tg(att["file_id"])
+    else:
+        txt = (srcmsg.get("text") or "").strip()
+        if txt.lower().startswith(("http://", "https://")):
+            raw = _download_link_audio(txt)
+        else:
+            send(chat_id, "Usage: send a voice/audio/video file with caption /transcribe "
+                          "[summary|translate <code>], or reply to one (or to a link) "
+                          "with /transcribe [summary|translate <code>].")
+            return
+    send(chat_id, "📝 Transcribing… (heavy Whisper)")
+    wav = _to_wav24(raw)
+    st = chat_settings(chat_id)
+    res = transcribe_audio_full(wav, hint_code=st.get("lang") if st.get("lang") != "auto" else None,
+                                model_size="small")
+    text = (res.get("text") or "").strip()
+    if not text:
+        send(chat_id, "❌ No speech could be transcribed from that.")
+        return
+    label = LANG_CODES.get(res.get("language") or "", res.get("language") or "?")
+    prob = res.get("probability")
+    conf = f" · Whisper {round(prob * 100)}%" if prob is not None else ""
+    send(chat_id, f"📝 *Transcript* ({label}{conf}):\n\n{text[:3800]}")
+    low = (arg_text or "").lower()
+    if "summar" in low:
+        try:
+            summary = ai_call([{"role": "system", "content":
+                                "Summarize the transcript in 3-5 short bullet points. "
+                                "Reply only with the summary."},
+                               {"role": "user", "content": text[:12000]}], max_tokens=400)
+            send(chat_id, "📌 *Summary*:\n\n" + summary.strip()[:3500])
+        except Exception as e:
+            send(chat_id, f"⚠️ Summary failed: {err_text(e)}")
+    if "translate" in low:
+        toks = low.split()
+        code = parse_lang_token(toks[toks.index("translate") + 1]) if "translate" in toks and len(toks) > toks.index("translate") + 1 else None
+        if code and code != "auto":
+            try:
+                rendered = translate_text(text[:8000], code)
+                send(chat_id, f"🌍 *Translation* ({LANG_CODES.get(code, code)}):\n\n{rendered[:3800]}")
+            except Exception as e:
+                send(chat_id, f"⚠️ Translation failed: {err_text(e)}")
+    _log_activity(chat_id, "you", "transcribe", label)
+
+
+def cmd_report(chat_id, arg=""):
+    a = (arg or "").strip().lower()
+    if a == "on":
+        update_setting(chat_id, report_on=True)
+        send(chat_id, "📊 Weekly report ON — every Monday 9:00 IST (also /report anytime).")
+        return
+    if a == "off":
+        update_setting(chat_id, report_on=False)
+        send(chat_id, "📊 Weekly report OFF.")
+        return
+    st = chat_settings(chat_id)
+    hist = st.get("history") or []
+    clar = [h["clarity"] for h in hist if h.get("clarity") is not None]
+    byv = {}
+    for h in hist:
+        byv[h.get("voice") or "staged"] = byv.get(h.get("voice") or "staged", 0) + 1
+    top = max(byv, key=byv.get) if byv else "—"
+    lines = [f"📊 *VoiceClone report* (v{VERSION})", "",
+             f"🎙 Clones recorded (last {len(hist)}): {len(hist)}"
+             + (f" · avg clarity {round(sum(clar) / len(clar))}%" if clar else ""),
+             f"🏆 Top voice: {top} · ⏳ Queued jobs: {len(list_jobs(chat_id))}",
+             f"💾 Sealed storage: {_fmt_size(_dir_total(STATE_DIR)[0])} "
+             f"(voices {len(voice_entries(chat_id))} file(s))",
+             f"🖥 Engine: {st.get('engine', 'auto')} · last attempt: "
+             f"{'OK' if (st.get('last_engine') or {}).get('ok') else 'busy/unknown'}"]
+    act = st.get("activity") or []
+    if act:
+        lines.append(f"🧾 Actions logged: {len(act)} (latest: {act[-1].get('action', '-')})")
+    send(chat_id, "\n".join(lines))
+
+
+def maybe_process_report(now_local=None):
+    try:
+        nl = now_local or datetime.now(IST)
+    except Exception:
+        return
+    if nl.weekday() != 0 or (nl.hour, nl.minute) < (9, 0):
+        return
+    week = f"{nl.isocalendar()[0]}-W{nl.isocalendar()[1]:02d}"
+    for chat_str, st in load_settings().items():
+        if not st.get("report_on") or st.get("report_week") == week:
+            continue
+        cid = int(chat_str)
+        cmd_report(cid)
+        update_setting(cid, report_week=week)
+        return
+
+
+def cmd_autobackup(chat_id, arg):
+    a = (arg or "").strip().lower()
+    if a == "on":
+        update_setting(chat_id, autobackup=True)
+        send(chat_id, "💾 Auto-backup ON — a sealed state zip lands here every 7 days.")
+    elif a == "off":
+        update_setting(chat_id, autobackup=False)
+        send(chat_id, "💾 Auto-backup OFF.")
+    elif not a:
+        st = chat_settings(chat_id)
+        last = st.get("last_backup_ts")
+        when = time.strftime("%b %d", time.localtime(last)) if last else "never yet"
+        send(chat_id, f"💾 Auto-backup: {'ON' if st.get('autobackup') else 'OFF'} · last sent {when}\n"
+                      "/autobackup on|off")
+    else:
+        send(chat_id, "Usage: /autobackup on|off")
+
+
+def maybe_process_autobackup():
+    for chat_str, st in load_settings().items():
+        if not st.get("autobackup"):
+            continue
+        last = float(st.get("last_backup_ts") or 0)
+        if time.time() - last >= 7 * 86400:
+            cmd_backup(int(chat_str))
+            return
+
+
+def cmd_whatsnew(chat_id):
+    try:
+        text = open("CHANGELOG.md").read()[:2000]
+    except Exception:
+        text = f"🎉 VoiceClone v{VERSION}\n\nSee /help for all commands."
+    send(chat_id, text)
 
 
 def handle_batch(msg, chat_id, caption="", source_msg=None):
@@ -4567,7 +5020,8 @@ def cmd_settings(chat_id):
              f" · 🔊 Fallback voice: {fb}",
              f"💬 Chat AI: {'ON' if st.get('chatmode') else 'OFF'} · "
              f"🖥 Engine: {st.get('engine', 'auto')} · "
-             f"💰 Cost-confirm: {'ON' if st.get('cost_confirm', True) else 'OFF'}",
+             f"💰 Cost-confirm: {'ON' if st.get('cost_confirm', True) else 'OFF'} · "
+             f"💾 Auto-backup: {'ON' if st.get('autobackup') else 'OFF'}",
              "",
              "Tap a button to toggle. Details: /help"]
     markup = {"inline_keyboard": [
@@ -4580,7 +5034,9 @@ def cmd_settings(chat_id):
         [{"text": f"💬 Chat AI: {_st(st.get('chatmode'))}", "callback_data": "vc_set_chatmode"},
          {"text": f"🖥 Engine: {st.get('engine', 'auto')} (next)", "callback_data": "vc_set_engine"}],
         [{"text": f"💰 Cost-confirm: {_st(st.get('cost_confirm', True))}",
-          "callback_data": "vc_set_costconfirm"}],
+          "callback_data": "vc_set_costconfirm"},
+         {"text": f"💾 Auto-backup: {_st(st.get('autobackup'))}",
+          "callback_data": "vc_set_autobackup"}],
     ]}
     send(chat_id, "\n".join(lines), markup=markup)
 
@@ -4988,6 +5444,8 @@ def dispatch_callback(cb):
                 update_setting(chat_id, engine=_order[(_cur + 1) % 3])
             elif key == "costconfirm":
                 update_setting(chat_id, cost_confirm=not st.get("cost_confirm", True))
+            elif key == "autobackup":
+                update_setting(chat_id, autobackup=not st.get("autobackup"))
             elif key == "quality":
                 order = ["low", "balanced", "high"]
                 cur = order.index(st.get("quality", "balanced")) if st.get("quality", "balanced") in order else 1
@@ -5147,6 +5605,29 @@ def dispatch_callback(cb):
             send_script(chat_id, kind)
             send(chat_id, "🎓 Step 2 of 4: record yourself reading that text "
                           "(quiet room, phone close) and send it here.")
+        elif data == "vc_langok":
+            pl = chat_settings(chat_id).get("pending_lang") or {}
+            update_setting(chat_id, pending_lang=None)
+            _lbl = LANG_CODES.get(pl.get("code") or "", pl.get("code") or "detected")
+            send(chat_id, f"✅ Language confirmed: *{_lbl}* — this clip clones in that language.")
+        elif data.startswith("vc_lang_"):
+            _code = data[len("vc_lang_"):]
+            pl = chat_settings(chat_id).get("pending_lang") or {}
+            if pl.get("pool") and pl.get("cid"):
+                _relang_clip(chat_id, _code, pl["pool"], pl["cid"])
+            else:
+                send(chat_id, "⌛ That check expired — use /relang <code> on your latest clip.")
+        elif data.startswith("vc_cpujob_"):
+            jid = data[len("vc_cpujob_"):]
+            if any(j["_id"] == jid for j in list_jobs(chat_id)):
+                if _dispatch_cpu_fallback(jid):
+                    send(chat_id, "🖥 CPU clone dispatched — the voice note arrives here in a few minutes.")
+                else:
+                    send(chat_id, "⚠️ Couldn't dispatch CPU runner just now — the queue will keep retrying.")
+            else:
+                send(chat_id, "⌛ That job is gone — /jobs to refresh.")
+        elif data.startswith("vc_jobcancel_"):
+            cmd_canceljob(chat_id, data[len("vc_jobcancel_"):])
         elif data == "vc_like":
             st = chat_settings(chat_id)
             lc = st.get("last_clone") or {}
@@ -5191,6 +5672,24 @@ def dispatch(msg):
     replied_att = audio_attachment(msg.get("reply_to_message"))
     replied_txt = is_txt_document(msg.get("reply_to_message"))
     replied_zip = is_zip_document(msg.get("reply_to_message"))
+
+    # media with /dub or /transcribe caption (video/audio files)
+    _dub_att = _dub_attachment(msg)
+    _cap_low = caption.lower()
+    if _dub_att and (_cap_low.startswith("/dub") or _cap_low.startswith("/transcribe")):
+        if setup_phase or uid not in ALLOWED:
+            log.warning("BLOCKED dub/transcribe uid=%s", uid)
+            return
+        try:
+            if _cap_low.startswith("/dub"):
+                handle_dub(msg, chat_id, caption=caption)
+            else:
+                _rest = caption.split(None, 1)[1] if " " in caption else ""
+                handle_transcribe(msg, chat_id, arg_text=_rest)
+        except Exception as e:
+            log.exception("dub/transcribe error")
+            send(chat_id, f"⚠️ {err_text(e)}")
+        return
 
     # audio attachments (voice note / audio file / audio document)
     if audio_attachment(msg):
@@ -5537,6 +6036,31 @@ def dispatch(msg):
                 cmd_activity(chat_id)
             elif cmd in ("/onboard", "/wizard"):
                 cmd_onboard(chat_id)
+            elif cmd == "/relang":
+                cmd_relang(chat_id, arg)
+            elif cmd == "/dub":
+                if _dub_attachment(msg.get("reply_to_message")):
+                    handle_dub(msg, chat_id, caption=text,
+                               source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "🎬 Send a video/audio file with caption /dub [voicename], "
+                                  "or reply to one with /dub [voicename]. "
+                                  "Only dub content you own/are licensed to use.")
+            elif cmd == "/transcribe":
+                _ratt = _dub_attachment(msg.get("reply_to_message"))
+                _rtxt = ((msg.get("reply_to_message") or {}).get("text") or "").strip()
+                if _ratt or _rtxt.lower().startswith(("http://", "https://")):
+                    handle_transcribe(msg, chat_id, arg_text=arg,
+                                      source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "📝 Reply to a voice/audio/video file (or paste a link) "
+                                  "with /transcribe [summary|translate <code>].")
+            elif cmd == "/report":
+                cmd_report(chat_id, arg)
+            elif cmd == "/autobackup":
+                cmd_autobackup(chat_id, arg)
+            elif cmd == "/whatsnew":
+                cmd_whatsnew(chat_id)
             elif cmd == "/status":
                 cmd_status(chat_id)
             elif cmd == "/jobs":
@@ -5705,7 +6229,8 @@ def main():
             maybe_process_queue()
             maybe_process_schedules()
             maybe_process_practice()
-            maybe_process_practice()
+            maybe_process_report()
+            maybe_process_autobackup()
         except Exception as e:
             log.warning("queue/schedule process check failed: %s", err_text(e))
         try:

@@ -136,6 +136,23 @@ carried over as far as the model allows.
 - 🗑️ **Trash + Undo:** deletes/discards go to a 7-day sealed trash with
   ↩️ Undo buttons. Reply-keyboard bottom menu + first-run 4-step wizard
   (`/onboard`, auto on first `/start` for fresh users).
+- 🎬 **Dubbing** `/dub` — caption a video/audio file (or reply to one): every
+  line is transcribed with timings (heavy Whisper), re-spoken in a saved
+  voice at its original duration, reassembled on the original timeline;
+  video comes back muxed MP4, audio as OGG. ≤10 min, ≤60 lines.
+- 📝 **Transcribe anything** `/transcribe [summary|translate <code>]` —
+  voice/video/audio file or link → transcript (+ AI summary/translation).
+- 🏅 **Recording language certainty:** uncertain transcripts escalate to
+  heavy Whisper `small`; if still unsure the bot asks *“Language correct?”*
+  with language buttons — tapping one re-listens (heavy model, forced
+  language) and retags the clip. `/relang <code>` does the same on demand
+  for the latest clip. Matters because the detected tag drives per-language
+  voice variants, clone routing and script-match scoring.
+- 📊 `/report` weekly stats (+ optional Monday 9am IST auto-report),
+  💾 `/autobackup` weekly sealed backup, 🐕 watchdog workflow alerts you
+  on Telegram if slices stop chaining, `/whatsnew` changelog, 🖥 CPU-now
+  buttons on queued jobs, 💡 auto-suggests training a language variant
+  after repeated mismatched-language clones.
 - 🔄 `/restart` cleanly restarts the bot process (settings/state already
   sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
   stacking toggle described above.
@@ -315,7 +332,8 @@ BOT BEHAVIOUR
   /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
   /fallback [voice|off] /storage /gpu /engine [auto|gpu|cpu] /ai <q>
   /coach [on [HH:MM]|off] /costconfirm [on|off] /export <name>
-  /backup /activity
+  /backup /activity /dub [voice] (file caption/reply) /transcribe [summary|translate <code>]
+  /relang <code> /report [on|off] /autobackup [on|off] /whatsnew
   /chatmode [on|off] /coach [on|off|HH:MM] /costconfirm [on|off]
   /export <name> /import (zip caption) /backup /restore (zip caption)
   /settings /styles /test [voice] [text] /fromlink [name] [lang] <url>
@@ -527,6 +545,52 @@ BOT BEHAVIOUR
   queries with an article prompt (inline audio impossible: needs public file
   URL, private Space files require auth) and silently empties non-owners.
   Enabling inline mode itself is a manual BotFather /setinline step.
+- RECORDING LANGUAGE CERTAINTY: prep_reference escalation — if pass1 is
+  empty, confidence <0.75, or script/hint disagree, re-listen with Whisper
+  "small" forced to the candidate/hint language; accept if >=60% length.
+  Report carries whisper_model/escalated/uncertain. _ingest_audio_bytes: when
+  uncertain, store pending_lang{pool,cid,code} and send LANG_CONFIRM_MARKUP
+  (✅ correct vc_langok + 11 language buttons vc_lang_<code>); tapping one
+  _relang_clip()s: heavy-model forced re-transcribe, updates clip meta
+  lang/ref_text/timing (pace recomputed), confirms to user. /relang <code>
+  applies to pending_lang clip, else active collect pool, else pending pool,
+  else last voice's pools (latest clip). save_named remaps pending_lang
+  pool/cid after moving clips to the named pool. WHY: lang tag drives
+  per-language variant selection + clone routing + script match; a wrong
+  "en" tag on Roman Hinglish (Whisper base AND small both misdetect it at
+  ~97% en — measured) silently picks the wrong variant, hence ask-the-user.
+- DUB: handle_dub(file caption /dub [voice] or reply): download (<=20MB bot
+  limit), ffmpeg extract 24k wav, transcribe_segments (small model,
+  hint=chat lang) -> segments (<=60, total <=600s); per segment synthesize
+  via _normalized_segments with duration=seg_dur/chunks through
+  space_clone(duration=...) (payload index 9); assemble sample-accurate
+  timeline (pad silence to segment start, append actual); video -> ffmpeg
+  mux copy+aac mp4, audio -> ogg document. Duration payload: space_clone
+  duration kwarg float-or-None at index 9.
+- TRANSCRIBE: /transcribe on file caption, reply file, or reply link text:
+  _to_wav24 whole file -> transcribe_audio_full(small, hint=lang) -> send
+  transcript (lang+confidence header); arg summary -> ai_call bullets;
+  translate <code> -> translate_text send. LINK downloads reuse
+  _download_link_audio; media finder _dub_attachment (video/audio/doc).
+- REPORT/AUTOBACKUP/WHATSNEW/WATCHDOG: cmd_report aggregates settings
+  history (count, avg clarity, top voice), queue count, _dir_total storage,
+  engine/last_engine, activity count; /report on sets report_on and poll
+  loop maybe_process_report sends Mondays >=09:00 IST once per ISO week
+  (report_week stamp; now_local injectable for tests). /autobackup on:
+  maybe_process_autobackup sends cmd_backup when last_backup_ts >=7d old
+  (cmd_backup stamps last_backup_ts after sending); settings toggle
+  vc_set_autobackup. /whatsnew reads CHANGELOG.md from checkout (<=2000
+  chars). watchdog.yml (cron */15 + dispatch, actions:read) runs
+  watchdog.py: latest successful voiceclone run >15min old -> check prior
+  watchdog runs created AFTER that bot run for "ALERT SENT" in logs
+  (download+unzip logs, skip own run id) -> alert once per outage via
+  Telegram to first ALLOWED_USERS id. Pure helpers _parse_ts/_should_alert.
+- JOBS CPU-NOW: cmd_jobs rows carry vc_cpujob_<jid> (dispatches CPU
+  workflow immediately) and vc_jobcancel_<jid> buttons.
+- AUTO-RETRAIN SUGGESTION: clone_speech record block counts per
+  settings lang_mismatch {voice:from->to} when voice_meta.lang !=
+  dominant_lang_code(text); at >=2 (once per key, lang_mismatch_suggested)
+  sends /retrain <voice> <code> suggestion after the clone.
 - Punctuation/prosody rules (all languages): protect abbreviations, initials
   and decimals with placeholders; em/en dashes, colons, semicolons, brackets
   and ellipses become comma pauses; quotes stripped; numeric ranges
@@ -603,7 +667,17 @@ TESTING (before deploying, all must pass)
    long text triggers confirm gate (0 Space calls), YES clones,
    /costconfirm off skips gate -> /export zip imports into fresh state dir,
    /backup zip restores a deleted voice, ../evil.zip restore aborts ->
-   /fromlink consent stages only, YES downloads (mock) + ingests/saves.
+   /fromlink consent stages only, YES downloads (mock) + ingests/saves ->
+   prep escalation calls base,base-forced,small in order and tags hi ->
+   uncertain ingest shows LANG_CONFIRM buttons, vc_lang_hi retags clip hi
+   with Hindi transcript, /relang hi does same on latest clip ->
+   /dub on audio returns OggS document with per-segment duration kwargs,
+   /dub on generated mp4 returns ftyp mp4 -> /transcribe summary sends
+   transcript+summary -> /jobs CPU-now callback dispatches recorded id ->
+   2 Hindi clones of an en voice trigger retrain suggestion ->
+   /report averages clarity, Monday processor stamps report_week ->
+   /autobackup due sends backup zip and stamps last_backup_ts ->
+   /whatsnew returns CHANGELOG head, watchdog _should_alert truth table.
 4. Language checks: Hindi/Telugu/Tamil/English sentences detect correctly;
    synthesize of mixed EN+HI text calls Space with English then Hindi labels.
 
