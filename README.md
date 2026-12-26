@@ -85,6 +85,12 @@ carried over as far as the model allows.
   (backoff 5m→60m, never expires on quota) until it succeeds and delivers
   itself. `/jobs`, `/canceljob <id>`, `/clearjobs`. Before queueing, one
   step-down retry at 16 steps may fit a smaller quota slice.
+- 🖥️ **OmniVoice CPU fallback (HF-free clone):** when GPU quota blocks a
+  queued job, the bot dispatches `cpu-fallback.yml`, which runs the *same
+  OmniVoice model* on GitHub runner CPU (vendored package, cached model,
+  16 steps ≈ 40 s per short line measured live) and delivers the actual
+  clone. (A CPU HF Space would be ideal but HF now requires PRO to create
+  new Gradio Spaces — 402 even for cpu-basic — so Actions CPU is the route.)
 - 🔊 **No-HF emergency fallback:** Kokoro-82M runs on the GitHub runner CPU
   (model cached in Actions) and speaks English texts instantly in a stock
   voice while the real clone queues — clearly labelled, `/fallback off`
@@ -211,10 +217,19 @@ STATE (must survive the 5-minute slices)
   plus a ready notice; non-quota errors delete after 3 attempts.
   /jobs lists, /canceljob <idsuffix> and /clearjobs remove.
   FALLBACK LADDER on quota error: (1) retry chunk at 16 steps, (2) enqueue
-  job (steps preset to 16), (3) Kokoro-82M on runner CPU speaks English
+  job (steps preset to 16), (2b) dispatch cpu-fallback.yml: OmniVoice itself
+  on runner CPU (torch CPU wheels, omnivoice package vendored by cloning the
+  k2-fsa/OmniVoice Space at job start, model in actions/cache, 16 steps,
+  measured ~40 s per short line, 45 min job timeout) delivers the clone and
+  deletes the job (race-guarded against primary delivery), (3) Kokoro-82M on runner CPU speaks English
   instantly in a stock voice (kokoro-onnx, models cached via actions/cache
   kokoro-models/, clearly labelled NOT the clone; /fallback off|voice).
-  Only (3) is quota-independent; (1)-(2) still need the Space eventually.
+  (2b) CPU workflow and (3) Kokoro are quota-independent; (1)-(2) still need the Space eventually.
+  NOTE: creating new HF Gradio Spaces currently requires PRO (402 even for
+  cpu-basic), so do not plan around a second Space; the Actions CPU runner
+  is the viable $0 fallback host. Bot slices dispatch cpu-fallback.yml via
+  workflow_dispatch with GH_TOKEN=github.token (workflow_dispatch events
+  DO create runs from GITHUB_TOKEN).
 - state/meta.enc = SealedBox(json settings per chat: speed, quality, style,
   lang, pronunciations, pronounce_voice, best, autofix, history,
   last_text/last_voice/last_clone, await_name, retrain(+lang), train_mode,
@@ -371,8 +386,10 @@ DEPLOY (step by step, verify each)
    calling it done.
 
 DELIVERABLES
-bot.py (single file), requirements.txt (requests, pynacl,
-faster-whisper, kokoro-onnx), .github/workflows/voiceclone.yml, state/key.pub,
+bot.py (single file), cpu_clone.py + requirements-cpu.txt (CPU fallback
+runner), requirements.txt (requests, pynacl,
+faster-whisper, kokoro-onnx), .github/workflows/voiceclone.yml +
+cpu-fallback.yml, state/key.pub,
 .gitignore, README with this prompt included. Final summary: what
 works (with the test evidence), what remains model-limited (accent
 transfer across languages, exact timing), and the exact manual steps
