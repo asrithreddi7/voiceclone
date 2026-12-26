@@ -112,7 +112,7 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "add", "done", "cancelstack", "pool", "stackmode", "stacking",
             "restart", "jobs", "canceljob", "clearjobs", "fallback", "styles",
             "settings", "test", "audiobook", "narrate", "schedule",
-            "schedules", "cancelschedule"}
+            "schedules", "cancelschedule", "storage"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -507,6 +507,7 @@ Your speaking pace & pauses are measured and matched automatically.
   `/test <voice>` — A/B quality test, tap the winner to save its settings
 • `/stackmode on|off` — stacking toggle (see section 1)
 • `/restart` — restart the bot process (fresh slice, settings kept)
+• `/storage` — live usage: voices, pools, queue, cache sizes
 • `/doctor` — last recording grade + tips · `/transcript <text>` — fix a
   mis-heard transcript · `/status` — voices + settings at a glance
 • 👍/👎 on any voice reply — 👍 remembers that voice's best settings,
@@ -3457,6 +3458,92 @@ def cmd_rename(chat_id, arg):
     send(chat_id, f"✅ Renamed to `/{new}` ({len(entries)} file(s), language variants kept).")
 
 
+def _fmt_size(n):
+    n = float(n or 0)
+    if n < 1024:
+        return f"{int(n)} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / 1048576:.2f} MB"
+
+
+def _dir_total(path):
+    total, count = 0, 0
+    if os.path.isdir(path):
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                    count += 1
+                except OSError:
+                    pass
+    return total, count
+
+
+def cmd_storage(chat_id):
+    lines = [f"💾 *Storage* — {_fmt_size(_dir_total(STATE_DIR)[0])} of sealed state "
+             f"in repo (guideline <5 GB, per-file <100 MB)", ""]
+    # trained voices, grouped by name
+    by_name = {}
+    for e in voice_entries(chat_id):
+        p = voice_path(e["name"], e["lang"])
+        size = os.path.getsize(p) if os.path.exists(p) else 0
+        g = by_name.setdefault(e["name"], {"size": 0, "files": 0, "durs": []})
+        g["size"] += size
+        g["files"] += 1
+        g["durs"].append(f"{e['lang'] or 'default'} {_fmt_size(size)}")
+    if by_name:
+        lines.append("*🎙 Voices*")
+        for name in sorted(by_name):
+            g = by_name[name]
+            lines.append(f"• /{name}: {_fmt_size(g['size'])} ({g['files']} file(s): "
+                         f"{', '.join(g['durs'])})")
+        lines.append("")
+    # clip pools (pending staging + per-voice)
+    pool_lines = []
+    seen_pools = set()
+    if os.path.isdir(CLIPS_DIR):
+        for pool in sorted(os.listdir(CLIPS_DIR)):
+            clips = load_pool(pool, chat_id)
+            if not clips:
+                continue
+            seen_pools.add(pool)
+            size = sum(os.path.getsize(clip_path(pool, c["id"]))
+                       for c in clips if os.path.exists(clip_path(pool, c["id"])))
+            pool_lines.append(f"• {pool}: {len(clips)} clip(s) · {_fmt_size(size)}")
+    if "pending" not in seen_pools:
+        pend = load_pending_pool(chat_id)
+        if pend:
+            legacy = ""
+            for p in (PENDING_ENC, LEGACY_REF_ENC):
+                if os.path.exists(p):
+                    legacy = _fmt_size(os.path.getsize(p))
+                    break
+            pool_lines.append(f"• pending: {len(pend)} clip(s) · {legacy or '(in pool dir)'}")
+    if pool_lines:
+        lines.append("*🧩 Clip pools*")
+        lines.extend(pool_lines)
+        lines.append("")
+    # queue jobs
+    jobs = list_jobs(chat_id)
+    if jobs:
+        jsize = sum(os.path.getsize(_job_path(j["_id"]))
+                    for j in jobs if os.path.exists(_job_path(j["_id"])))
+        lines.append(f"*⏳ Queued jobs*: {len(jobs)} · {_fmt_size(jsize)}")
+        lines.append("")
+    # result cache (shared, capped at 20 by design)
+    csize, ccount = _dir_total(CACHE_DIR)
+    if ccount:
+        lines.append(f"*🎯 Clone cache*: {ccount} entr{'y' if ccount == 1 else 'ies'} · "
+                     f"{_fmt_size(csize)} (cap 20)")
+        lines.append("")
+    # settings/meta
+    if os.path.exists(META_ENC):
+        lines.append(f"*⚙️ Settings/meta*: {_fmt_size(os.path.getsize(META_ENC))}")
+    lines.append("\nAll voice audio is sealed ciphertext — sizes only, contents key-locked.")
+    send(chat_id, "\n".join(lines))
+
+
 def cmd_status(chat_id):
     meta, _ = load_pending()
     lines = []
@@ -4328,6 +4415,8 @@ def dispatch(msg):
                 cmd_styles(chat_id)
             elif cmd == "/test":
                 cmd_test(chat_id, arg)
+            elif cmd == "/storage":
+                cmd_storage(chat_id)
             elif cmd == "/status":
                 cmd_status(chat_id)
             elif cmd == "/jobs":

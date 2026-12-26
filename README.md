@@ -275,7 +275,7 @@ BOT BEHAVIOUR
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
   /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
-  /fallback [voice|off] /settings /styles /test [voice] [text]
+  /fallback [voice|off] /storage /settings /styles /test [voice] [text]
   /audiobook [voice] (txt caption) /narrate [voice] (txt caption)
   /schedule <in 2h|daily 9:00|today 21:30|tomorrow 8am> <voice|-> <text>
   /schedules /cancelschedule <id>
