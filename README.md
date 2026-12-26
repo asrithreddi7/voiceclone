@@ -98,6 +98,24 @@ carried over as far as the model allows.
   ⏰ `/schedule daily 9:00 voice1 <text>` timed clones (IST, persisted).
 - ⚡ Quota queue now dispatches the CPU OmniVoice workflow *immediately*
   on enqueue (not next slice).
+- 💬 **Small built-in AI + chat mode:** `/ai <question>` (Pollinations, with
+  per-chat history). `/chatmode on` — plain sentences like *"rahul voice me
+  whisper karke happy birthday bolo"* are parsed (voice/style/lang/translate)
+  and cloned without commands; obvious plain texts still speak as-is.
+- 🖥️ **Engine toggle + live GPU status:** `/engine auto|gpu|cpu` (auto = GPU
+  then CPU workflow then queue; gpu = Space only; cpu = CPU workflow first)
+  and `/gpu` (Space queue/reachability probe, last attempt outcome, queued
+  jobs, CPU-fallback dispatches, Kokoro readiness). `/costconfirm on|off`
+  asks ✅ before big clones (≥4 chunks / >2500 chars / high-quality long).
+- 🎓 **Practice coach:** `/coach on [HH:MM]` daily IST script + streak;
+  every graded recording while on updates streak/grade history (`/coach` status).
+- 📦 **Bundles & backup:** `/export <voice>` sealed zip (voice files + pool
+  clips, sealed at rest inside the zip too) ↔ send zip with `/import`;
+  `/backup` zips the whole sealed `state/` ↔ send it back with `/restore`
+  (validated: zip-slip entries abort the restore untouched).
+- 🔗 **Clone from a link:** `/fromlink [name] [lang] <url>` — consent button
+  first, yt-dlp extracts audio (≤25 MB) on the runner, then the normal
+  grade/transcribe/train pipeline. Own/licensed content only.
 - 🔄 `/restart` cleanly restarts the bot process (settings/state already
   sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
   stacking toggle described above.
@@ -275,7 +293,10 @@ BOT BEHAVIOUR
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
   /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
-  /fallback [voice|off] /storage /settings /styles /test [voice] [text]
+  /fallback [voice|off] /storage /gpu /engine [auto|gpu|cpu] /ai <q>
+  /chatmode [on|off] /coach [on|off|HH:MM] /costconfirm [on|off]
+  /export <name> /import (zip caption) /backup /restore (zip caption)
+  /settings /styles /test [voice] [text] /fromlink [name] [lang] <url>
   /audiobook [voice] (txt caption) /narrate [voice] (txt caption)
   /schedule <in 2h|daily 9:00|today 21:30|tomorrow 8am> <voice|-> <text>
   /schedules /cancelschedule <id>
@@ -363,6 +384,48 @@ BOT BEHAVIOUR
 - Stack pitch guard: analyze_wav also computes zcr_median (median zero-
   crossing-rate Hz over speech windows); stacked clips whose pitch proxy
   differs >45% from pool median get a "different speaker?" warning (clip kept).
+- Small AI + conversational cloning: /ai chats via Pollinations with capped
+  per-chat history in settings. /chatmode on: plain messages first pass a
+  local intent-hint check (speak/voice/whisper/bolo/translate... or a saved
+  voice name), then an AI JSON parse {clone,text,voice,style,lang,translate_to}
+  (invalid voice/lang dropped); parse failure falls back to speaking the raw
+  text. BotFather note: inline queries answered with a prompt-to-open-bot
+  article (owner only; inline audio needs a public file URL a private Space
+  cannot provide) — enable inline via BotFather /setinline if wanted.
+- Engine modes: settings engine auto|gpu|cpu. auto = GPU Space, quota ->
+  queue + immediate cpu-fallback dispatch + Kokoro for English. gpu = Space
+  only + queue (no CPU dispatch, no Kokoro). cpu = enqueue+dispatch CPU
+  workflow immediately (steps 12), never calls the Space. /gpu probes
+  Space /gradio_api/queue/status with token, shows queue/ETA, last recorded
+  attempt (clone_speech success + quota failures stamp last_engine
+  {ok,kind,ts}), queued jobs and how many had cpu_dispatched_ts stamped by
+  _dispatch_cpu_fallback on HTTP 204, Kokoro model presence.
+- Cost confirm: in do_clone after translation/autofix + voice resolve, if
+  cost_confirm (default on) and estimate (>=4 chunks, or >2500 chars, or
+  >=48 steps & >1200 chars) -> pending_confirm{sent final text,voice,style,
+  lang} + confirm buttons; YES re-enters do_clone skip_confirm+skip_autofix.
+- Practice coach: settings practice{enabled,time IST HH:MM,streak,last_day,
+  last_sent_day,grades[{ts,grade}]}; poll loop sends ONE random script/day
+  when due (pool thread); every recording graded while enabled appends grade
+  and updates streak (today/yesterday/new). /coach on|off|status.
+- Bundles/backup: /export <name> zip = manifest.json + sealed voice .enc
+  files copied as-is + pool clips re-sealed (never plaintext inside zip);
+  /import (zip caption or reply) validates zip (count/size), unseals each
+  entry, rewrites chat owner to importer, saves voice/clips. /backup zips
+  whole state/ (<=45MB); /restore validates every entry (state/ prefix
+  stripped, no .. or absolute, .enc/.pub only, <=500 files/100MB) BEFORE
+  touching anything, then clears voices/clips/jobs/cache + loose sealed
+  files and writes the bundle; unsafe entry aborts untouched.
+- Clone-from-link: /fromlink [name] [lang] <url> stages pending_link and
+  shows a consent confirm (own/licensed content only, warns datacenter
+  downloads may be blocked); YES submits pool job: yt_dlp CLI
+  (-x wav, --no-playlist, --max-filesize 25M, timeout 600) on the runner,
+  size cap 30MB, then the SAME ingest pipeline as a voice note (named form
+  clears pending+collect, ingests, save_named). Voice intake refactor:
+  handle_reference only downloads Telegram file, _ingest_audio_bytes does prep+pool.
+- Per-voice analytics: history entries store clarity/quality/steps;
+  /status shows top voices by count with avg clarity; two clarity>=95 takes
+  for one voice auto-save best[] params (hands-free thumbs-up).
 - Punctuation/prosody rules (all languages): protect abbreviations, initials
   and decimals with placeholders; em/en dashes, colons, semicolons, brackets
   and ellipses become comma pauses; quotes stripped; numeric ranges
@@ -432,7 +495,14 @@ TESTING (before deploying, all must pass)
    /audiobook resume caption "2–2 of 2", /narrate zip lines.json timings
    start at 0.45s -> /schedule in-1m runs once and vanishes,
    daily reschedules future -> quota error enqueues AND dispatches
-   cpu-fallback immediately (mock records job id).
+   cpu-fallback immediately (mock records job id) ->
+   /ai replies + stores history, /chatmode intent JSON clones with style ->
+   /coach due sends script and a graded voice note sets streak=1 ->
+   /engine cpu queues without Space calls, /gpu reports probe+last attempt ->
+   long text triggers confirm gate (0 Space calls), YES clones,
+   /costconfirm off skips gate -> /export zip imports into fresh state dir,
+   /backup zip restores a deleted voice, ../evil.zip restore aborts ->
+   /fromlink consent stages only, YES downloads (mock) + ingests/saves.
 4. Language checks: Hindi/Telugu/Tamil/English sentences detect correctly;
    synthesize of mixed EN+HI text calls Space with English then Hindi labels.
 
