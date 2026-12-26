@@ -116,6 +116,26 @@ carried over as far as the model allows.
 - 🔗 **Clone from a link:** `/fromlink [name] [lang] <url>` — consent button
   first, yt-dlp extracts audio (≤25 MB) on the runner, then the normal
   grade/transcribe/train pipeline. Own/licensed content only.
+- 🤖 **AI operator + small assistant:** `/ai <question>` chats with memory.
+  `/chatmode on` upgrades plain messages to a *state-aware operator*: the
+  free AI receives a bot-state snapshot (voices, stacking, engine, queue,
+  last activity) and chooses ONE validated tool action (clone / save /
+  stack / delete / retrain / style / language / schedule / export / backup /
+  answer). Destructive actions and big spends always get ✅/🛑 buttons first;
+  every action lands in the `/activity` audit log (👤 you · 🤖 AI · ⏳ queue).
+- 🖥️ **Engine toggle + GPU status:** `/engine auto|gpu|cpu` and `/gpu`
+  (Space queue probe, last-attempt outcome, queued/CPU-dispatched counts).
+- 🎓 **Practice coach:** `/coach on [HH:MM]` daily IST script + streaks;
+  every graded recording while on updates streak/grades (`/coach` status).
+- 📦 **Bundles & backup:** `/export <voice>` sealed zip ↔ `/import`;
+  `/backup` whole-state zip ↔ `/restore` (validated, traversal-safe).
+- 🔗 **Clone from link:** `/fromlink [name] [lang] <url>` — consent button,
+  yt-dlp extraction on the runner, then the normal ingest pipeline.
+- 💰 **Cost-confirm:** big clones (≥4 chunks / >2500 chars / high+long)
+  ask ✅ before spending GPU quota (`/costconfirm off` disables).
+- 🗑️ **Trash + Undo:** deletes/discards go to a 7-day sealed trash with
+  ↩️ Undo buttons. Reply-keyboard bottom menu + first-run 4-step wizard
+  (`/onboard`, auto on first `/start` for fresh users).
 - 🔄 `/restart` cleanly restarts the bot process (settings/state already
   sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
   stacking toggle described above.
@@ -294,6 +314,8 @@ BOT BEHAVIOUR
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
   /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
   /fallback [voice|off] /storage /gpu /engine [auto|gpu|cpu] /ai <q>
+  /coach [on [HH:MM]|off] /costconfirm [on|off] /export <name>
+  /backup /activity
   /chatmode [on|off] /coach [on|off|HH:MM] /costconfirm [on|off]
   /export <name> /import (zip caption) /backup /restore (zip caption)
   /settings /styles /test [voice] [text] /fromlink [name] [lang] <url>
@@ -426,6 +448,85 @@ BOT BEHAVIOUR
 - Per-voice analytics: history entries store clarity/quality/steps;
   /status shows top voices by count with avg clarity; two clarity>=95 takes
   for one voice auto-save best[] params (hands-free thumbs-up).
+- AI OPERATOR (chatmode): local intent-hint gate (speak/voice/style/translate
+  verbs, style words, saved voice names in text) -> ai_call with a compact
+  state SNAPSHOT (voices+langs, stack_on, collect session, staged clip count,
+  engine/lang/style/quality/speed/autofix/autotranslate/fallback/cost_confirm,
+  queued jobs, last_voice/text/engine, last 5 activity) -> strict JSON ONE
+  action from whitelist (clone, save_voice, start_stack, finish_stack,
+  cancel_stack, set_stacking, delete_voice, clear_staged, retrain, set_style,
+  set_language, schedule, export_voice, backup, answer) -> LOCAL validation
+  (valid_name/parse_lang_token/style len) -> delete/clear_staged gated by
+  vc_ai_yes/no buttons (pending_ai in settings) -> _execute_ai_action maps to
+  EXISTING functions only (do_clone actor=ai, save_named, cmd_stack,
+  finish_collection, cmd_cancel_stack, _set_stacking, cmd_forget,
+  cmd_lang, cmd_schedule, cmd_export, cmd_backup). AI never receives audio
+  or secrets. /ai = plain chat with capped ai_history (last 8 pairs).
+  Activity log: settings activity[] max20 {ts,actor you|ai|queue|schedule,
+  action,detail}; logged by clone_speech (actor param), save_named,
+  finish_collection, cmd_forget, _set_stacking, cmd_engine, cmd_schedule.
+  /activity renders it. Per-voice analytics: history entries carry
+  clarity/quality/steps; /status averages them; 2 takes >=95% clarity for a
+  voice auto-saves best[] params (hands-free thumbs-up).
+- ENGINE MODES: settings engine auto|gpu|cpu (default auto). cpu: do_clone
+  enqueues job BEFORE any Space call, steps preset 12, dispatches
+  cpu-fallback immediately. gpu: quota failures queue only (no CPU dispatch
+  in _run_job, no Kokoro fallback in do_clone). auto: Space -> stepdown ->
+  queue + immediate CPU dispatch + Kokoro (English). /gpu probes Space
+  /gradio_api/queue/status (Bearer), shows last_engine stamped by
+  clone_speech success / quota failures (_record_engine), queued jobs with
+  cpu_dispatched_ts stamped by _dispatch_cpu_fallback on HTTP 204, Kokoro
+  model files presence. /costconfirm: do_clone (after translate/autofix and
+  voice resolve, before cloning) estimates chunks via _normalized_segments
+  and steps; >=4 chunks or >2500 chars or (>=48 steps & >1200) -> stores
+  pending_confirm{final text,voice,style,lang} + vc_confirm_yes/no buttons;
+  YES re-enters do_clone(skip_autofix,skip_confirm) on the FINAL text.
+- TRASH/UNDO: _trash_pack(entries[{kind voice|clip,name,lang,pool,cid,meta,
+  wav}]) seals each into state/trash/<group>_<i>.enc with trash_group/ts
+  (prunes >7d first); _trash_restore(gid,chat) unseals via _unpack(load_blob)
+  (NOT _unpack_sealed — that double-unseals blob-loaded data; _unpack_sealed
+  is only for raw sealed bytes from zips), strips trash fields, re-saves
+  voice/clip, deletes trash file. Wired into cmd_forget (all/name/lang/
+  staged), vc_discard, cmd_cancel_stack, vc_clipdel — each confirmation
+  message carries ↩️ Undo button vc_undo_<gid>.
+- PRACTICE COACH: settings practice{enabled,time IST HH:MM,streak,last_day,
+  last_sent_day,grades[{ts,grade}]}. Poll loop maybe_process_practice sends
+  ONE random script/day when due (pool thread, send_script sets expected).
+  _ingest_audio_bytes records grade via _record_practice_grade (streak:
+  today=yesterday+1 else reset 1; same-day repeats don't increment).
+  /coach on [HH:MM]|off|status.
+- BUNDLES/BACKUP: /export <name> zip = manifest.json + sealed voice .enc
+  files copied as-is + pool clips RE-SEALED via seal(_pack(...)) (never
+  plaintext in zip); /import (zip caption or reply) validates zip
+  (count/size), _unpack_sealed per entry, rewrites meta.chat to importer,
+  save_voice/save_clip. /backup zips whole state/ (<=45MB, .enc/.pub only);
+  /restore validates ALL entries first (strip state/ prefix, reject abs/
+  .. paths, .enc/.pub only, <=500 files/100MB) — unsafe entry aborts with
+  NOTHING changed — then clears voices/clips/jobs/cache + loose sealed
+  files and writes bundle. Suggests /restart after.
+- CLONE FROM LINK: /fromlink [name] [lang] <url> -> pending_link + consent
+  buttons (vc_link_yes/no, own/licensed content warning). YES submits pool
+  job _process_link: yt_dlp CLI (-x wav, --no-playlist, --max-filesize 25M,
+  timeout 600) -> bytes -> _ingest_audio_bytes (handle_reference refactor:
+  downloads Telegram file then delegates; _ingest contains prep+pool logic);
+  named form clears pending+collect, ingests, save_named(name,lang).
+  requirements: yt-dlp. Datacenter-IP blocks (YouTube) surface as friendly
+  download-failed message with file-upload tip.
+- REPLY KEYBOARD + WIZARD: /start sends HELP+MAIN_MARKUP then a
+  resize_keyboard REPLY_KEYBOARD message (🎙 New voice, 💬 Clone text,
+  🎙 Voices, ⚙️ Settings, 📊 Status, 🧩 Stack clips, ⏰ Schedule, 💾 Storage).
+  Plain-text dispatch intercepts exact REPLY_LABELS FIRST (before await_*
+  and chatmode), clone_text sets await_clone (next plain text speaks it,
+  precedence over chatmode parse). Fresh-user wizard: /start with no
+  voices/history/last_text and onboarding not done -> cmd_onboard step1
+  language buttons (vc_onb_en|hi|hinglish -> sets lang + send_script native
+  kind, step2); ingest advances step2->3, save_named 3->4, first recorded
+  clone_speech 4->done + completion message. /onboard|/wizard re-enters.
+- VERSION constant stamped in main log line (was stale "v3") and /status header.
+- INLINE: allowed_updates += inline_query; dispatch_inline answers owner
+  queries with an article prompt (inline audio impossible: needs public file
+  URL, private Space files require auth) and silently empties non-owners.
+  Enabling inline mode itself is a manual BotFather /setinline step.
 - Punctuation/prosody rules (all languages): protect abbreviations, initials
   and decimals with placeholders; em/en dashes, colons, semicolons, brackets
   and ellipses become comma pauses; quotes stripped; numeric ranges

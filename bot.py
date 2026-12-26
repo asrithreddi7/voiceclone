@@ -83,6 +83,7 @@ VOICES_DIR = os.path.join(STATE_DIR, "voices")
 CLIPS_DIR = os.path.join(STATE_DIR, "clips")   # multi-audio pools: clips/<pool>/<id>.enc
 JOBS_DIR = os.path.join(STATE_DIR, "jobs")     # sealed retry-queue job snapshots
 CACHE_DIR = os.path.join(STATE_DIR, "cache")   # sealed clone-result cache (hash-keyed)
+TRASH_DIR = os.path.join(STATE_DIR, "trash")   # soft-delete undo bin (7-day retention)
 POOL_MAX_CLIPS = 20
 QUEUE_MAX_PER_CHAT = 5
 KOKORO_DIR = os.environ.get("KOKORO_DIR", "kokoro-models")
@@ -100,6 +101,7 @@ TEXT_MAX = 4000          # per clone request (auto-chunked)
 CHUNK_MAX = 600
 BATCH_MAX_LINES = 10
 SR = 24000
+VERSION = "8.0.0"
 
 AI_URL = "https://text.pollinations.ai/openai"
 
@@ -114,7 +116,7 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "settings", "test", "audiobook", "narrate", "schedule",
             "schedules", "cancelschedule", "storage", "gpu", "engine", "ai",
             "chatmode", "coach", "costconfirm", "export", "import", "backup",
-            "restore", "fromlink"}
+            "restore", "fromlink", "activity", "onboard", "wizard"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -458,9 +460,10 @@ grade 🩺 + transcript 📝 back. Tips:
 • `/stackmode on` then `/stack` — stacking: send MANY clips one by one,
   then `/done` learns from the best speech across *all* clips. OFF (default)
   = each voice note simply replaces the staged one, no stacking at all
-• `/coach on` — daily practice script + streak 🔥
+• `/coach on` — daily practice script + streak 🔥 (grades your recordings)
 • `/fromlink <url>` — train from a video/audio link (your own/licensed
   content only — consent button first)
+• `/onboard` — the guided 4-step setup wizard (auto-starts for new users)
 • `/mode faithful` — keep natural timing · `/mode clean` — clearest speech
 
 ━━━━━━━━━━━━━━━
@@ -489,6 +492,11 @@ Reply to someone's voice note with your text = clones that voice.
 • `/engine auto|gpu|cpu` — pick GPU Space, CPU workflow, or automatic ·
   `/gpu` — live engine status (queue, last attempt, fallback state)
 • `/costconfirm on|off` — big clones ask ✅ before spending GPU quota
+• `/ai <question>` — small built-in assistant · `/chatmode on` — plain
+  sentences like "rahul voice me whisper karke happy birthday bolo" just work
+• `/engine auto|gpu|cpu` — GPU Space, CPU workflow, or automatic ·
+  `/gpu` — live engine status (queue, last attempt, fallbacks)
+• `/costconfirm on|off` — ask ✅ before quota-heavy clones
 • `/fallback am_onyx|off` — if the voice engine is quota-busy, English
   texts are spoken instantly in a local stock voice while your clone queues
 • `/pronounce schedule=sked-jool` — teach YOUR pronunciation of a word
@@ -513,6 +521,9 @@ Your speaking pace & pauses are measured and matched automatically.
 • `/costconfirm on|off` — ask before big quota-spending clones
 • `/export <voice>` + `/import` — sealed voice bundle out/in ·
   `/backup` + send zip with `/restore` — full sealed-state backup out/in
+• `/export <voice>` / `/import` — sealed voice bundle out/in ·
+  `/backup` / send zip `/restore` — full sealed-state backup out/in
+• `/activity` — recent bot actions (you + AI) audit log
 • `/jobs` — clones waiting for engine quota (auto-retry) ·
   `/canceljob <id>` cancels one
 • `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
@@ -1966,7 +1977,8 @@ def _run_job(jid):
                          voice_name=meta.get("voice_name"),
                          ref_text=meta.get("ref_text", ""),
                          params_override=meta.get("params_override") or None,
-                         record=True, voice_meta=meta.get("voice_meta") or None)
+                         record=True, voice_meta=meta.get("voice_meta") or None,
+                         actor="queue")
         except Exception as e:
             attempts = int(meta.get("attempts") or 0) + 1
             if _is_quota_error(e):
@@ -2354,6 +2366,10 @@ CONFIRM_MARKUP = {"inline_keyboard": [[
     {"text": "✅ Clone it", "callback_data": "vc_confirm_yes"},
     {"text": "🛑 Cancel", "callback_data": "vc_confirm_no"},
 ]]}
+AI_CONFIRM_MARKUP = {"inline_keyboard": [[
+    {"text": "✅ Yes, do it", "callback_data": "vc_ai_yes"},
+    {"text": "🛑 Cancel", "callback_data": "vc_ai_no"},
+]]}
 LINK_MARKUP = {"inline_keyboard": [[
     {"text": "✅ I have rights — download & train", "callback_data": "vc_link_yes"},
     {"text": "🛑 Cancel", "callback_data": "vc_link_no"},
@@ -2361,7 +2377,8 @@ LINK_MARKUP = {"inline_keyboard": [[
 
 
 def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
-                 params_override=None, record=True, feedback=True, voice_meta=None):
+                 params_override=None, record=True, feedback=True, voice_meta=None,
+                 actor="you"):
     params = effective_params(chat_id, voice_name, voice_meta)
     if params_override:
         params.update(params_override)
@@ -2463,6 +2480,13 @@ def clone_speech(chat_id, text, wav, voice_name=None, ref_text="",
                 _upd["best"] = _best
                 log.info("auto-best params saved for %s (clarity>=95 x%d)", _vkey, len(_same))
         update_setting(chat_id, **_upd)
+        _log_activity(chat_id, actor, "clone",
+                      f"{voice_name or 'staged'} voice clarity={clarity}%")
+        _onb = st.get("onboarding") or {}
+        if _onb.get("step") == 4 and not _onb.get("done"):
+            update_setting(chat_id, onboarding=dict(_onb, step=4, done=True))
+            send(chat_id, "🎉 *Setup complete!* Your voice is ready.\n"
+                          "Use the menu buttons below — /start shows everything.")
     log.info("cloned %d chars -> chat %s (clarity=%s cache=%s)",
              len(text), chat_id, clarity, from_cache)
     return params
@@ -2512,7 +2536,7 @@ def resolve_voice(chat_id, voice_name=None, text=""):
 
 
 def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=False,
-             lang_override=None, translate_to=None, skip_confirm=False):
+             lang_override=None, translate_to=None, skip_confirm=False, actor="you"):
     text = (text or "").strip()
     if not text:
         send(chat_id, "Send the *text* you want spoken.")
@@ -2593,7 +2617,7 @@ def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=F
     send(chat_id, "⏳ cloning… (~15 s; longer texts take a bit more)")
     try:
         clone_speech(chat_id, text, wav, voice_name=label, ref_text=ref_text,
-                     params_override=override or None, voice_meta=meta)
+                     params_override=override or None, voice_meta=meta, actor=actor)
     except Exception as e:
         if not _is_quota_error(e):
             raise
@@ -2634,7 +2658,7 @@ def preview_voice(chat_id, name, wav, ref_text="", voice_meta=None):
         log.warning("preview failed: %s", e)
 
 
-def save_named(chat_id, name, lang_token=None):
+def save_named(chat_id, name, lang_token=None, actor="you"):
     name = valid_name(name)
     if not name:
         send(chat_id, "❌ Name: 2–20 chars, starts with a letter, letters/digits/_ "
@@ -2674,6 +2698,13 @@ def save_named(chat_id, name, lang_token=None):
                   f"Use /{name} <text> anytime — /add {name} stacks more clips later. Preview:")
     preview_voice(chat_id, name, wav, ref_text=meta.get("ref_text", ""),
                   voice_meta=dict(meta, lang=lang_code))
+    _onb = chat_settings(chat_id).get("onboarding") or {}
+    if _onb.get("step") == 3 and not _onb.get("done"):
+        update_setting(chat_id, onboarding=dict(_onb, step=4))
+        send(chat_id, f"🎓 Step 4 of 4: send any text now — "
+                      f"`/{name}` will speak it in your cloned voice!")
+    _log_activity(chat_id, actor, "save_voice",
+                  f"{name} from {meta.get('_count', 1)} clip(s)")
 
 
 ASK_MARKUP = {"inline_keyboard": [
@@ -2734,22 +2765,14 @@ def _active_collect(chat_id):
 def cmd_stackmode(chat_id, arg):
     a = (arg or "").strip().lower()
     if a in ("on", "true", "yes"):
-        update_setting(chat_id, stack_on=True)
+        _set_stacking(chat_id, True, "you")
         send(chat_id, "🧩 *Stacking ON* — voice notes pile into one pooled voice "
                       "and train together.\n/stack starts a session · /add <name> "
                       "appends to a saved voice · new clips offer Add/Done buttons.\n"
                       "/stackmode off turns it fully off again.")
         return
     if a in ("off", "false", "no"):
-        coll = _active_collect(chat_id)
-        pool = coll.get("pool") or "pending"
-        if pool == "pending":
-            clear_pending()
-        else:
-            for cid in coll.get("clip_ids") or []:
-                delete_clip(pool, cid)
-        update_setting(chat_id, stack_on=False, collect=None, train_mode=None,
-                       retrain=None, retrain_lang=None, await_name=None)
+        _set_stacking(chat_id, False, "you")
         send(chat_id, "🧩 *Stacking OFF* — every voice note now replaces the staged "
                       "voice (single-clip mode, no stacking buttons). "
                       "Any active stacking session was cancelled and its "
@@ -2780,7 +2803,7 @@ def cmd_restart(chat_id):
     threading.Timer(1.5, _hard_exit).start()
 
 
-def finish_collection(chat_id):
+def finish_collection(chat_id, actor="you"):
     """Train from the stacked pool: pending -> preview+ask, named -> save+preview."""
     if not stacking_on(chat_id):
         update_setting(chat_id, collect=None)
@@ -2805,6 +2828,7 @@ def finish_collection(chat_id):
                                       timing=meta.get("timing"))
         update_setting(chat_id, collect=None, train_mode=None, retrain=None,
                        retrain_lang=None, await_name=None, last_voice=name)
+        _log_activity(chat_id, actor, "train_voice", f"{name} from {len(clips)} clip(s)")
         send(chat_id, f"✅ `/{name}` trained from 🧩 {len(clips)} clip(s) "
                       f"({meta.get('dur', '?')} s composite)"
                       + (" — re-trained." if existed else ".") + " Preview:")
@@ -2812,6 +2836,7 @@ def finish_collection(chat_id):
                       voice_meta=meta)
     else:
         update_setting(chat_id, collect=None, train_mode=None)
+        _log_activity(chat_id, actor, "stack_staged", f"{len(clips)} clip(s)")
         send(chat_id, f"🧩 {len(clips)} clip(s) stacked → {meta.get('dur', '?')} s "
                       "composite. Listen to the preview:")
         try:
@@ -2862,21 +2887,32 @@ def cmd_stack(chat_id, arg, add_only=False):
                   "When done: /done (or the ✅ Done button). /cancelstack abandons this session.")
 
 
-def cmd_cancel_stack(chat_id):
+def cmd_cancel_stack(chat_id, actor="you"):
     coll = _active_collect(chat_id)
     if not coll:
         send(chat_id, "🧩 No stacking session active. /stack to start one.")
         return
     pool = coll.get("pool") or "pending"
     if pool == "pending":
+        _trash = [{"kind": "clip", "pool": "pending", "cid": c["id"],
+                   "meta": c["meta"], "wav": c["wav"]}
+                  for c in load_pending_pool(chat_id)]
+        _gid = _trash_pack(_trash)
         clear_pending()
     else:
+        _ids = set(coll.get("clip_ids") or [])
+        _trash = [{"kind": "clip", "pool": pool, "cid": c["id"],
+                   "meta": c["meta"], "wav": c["wav"]}
+                  for c in load_pool(pool, chat_id) if c["id"] in _ids]
+        _gid = _trash_pack(_trash)
         for cid in coll.get("clip_ids") or []:
             delete_clip(pool, cid)
     update_setting(chat_id, collect=None, train_mode=None, retrain=None,
                    retrain_lang=None, await_name=None)
+    _log_activity(chat_id, actor, "cancel_stack", pool)
     send(chat_id, "🧩 Stacking cancelled — session clips discarded. "
-                  "Previously saved voices are untouched.")
+                  "Previously saved voices are untouched.",
+         markup=_undo_markup(_gid))
 
 
 def cmd_pool(chat_id, arg):
@@ -3023,6 +3059,11 @@ def _ingest_audio_bytes(chat_id, raw, caption=None):
     _streak = _record_practice_grade(chat_id, report.get("grade") or "?")
     if _streak is not None:
         send(chat_id, f"🎓 Practice grade recorded — streak {_streak} day(s) 🔥")
+    _onb = chat_settings(chat_id).get("onboarding") or {}
+    if _onb.get("step") == 2 and not _onb.get("done"):
+        update_setting(chat_id, onboarding=dict(_onb, step=3))
+        send(chat_id, "🎓 Step 3 of 4: tap 💾 Save as voice (or name it) "
+                      "to finish training your voice.")
 
     clips_now = (load_pending_pool(chat_id) if pool == "pending"
                  else load_pool(pool, chat_id))
@@ -3257,7 +3298,7 @@ def _next_schedule(spec_tokens, now_ts=None):
     return None, None, None
 
 
-def cmd_schedule(chat_id, arg):
+def cmd_schedule(chat_id, arg, actor="you"):
     tokens = (arg or "").split()
     if len(tokens) >= 3 and tokens[0].lower() == "in":
         spec, rest = tokens[:2], tokens[2:]
@@ -3290,6 +3331,7 @@ def cmd_schedule(chat_id, arg):
     schedules.append({"id": sid, "text": text[:1000], "voice": voice,
                       "next_ts": next_ts, "kind": kind, "label": label})
     update_setting(chat_id, schedules=schedules)
+    _log_activity(chat_id, actor, "schedule", label)
     when = time.strftime("%b %d %H:%M", time.localtime(next_ts))
     send(chat_id, f"⏰ Scheduled ({label}) — first delivery {when} IST, "
                   f"voice {('/' + voice) if voice else '(staged/last)'}, id `{sid[-6:]}`. "
@@ -3348,7 +3390,7 @@ def _run_schedule(sid, chat_id):
                           f"{('/' + sched['voice']) if sched.get('voice') else '(staged)'} not found.")
             return
         clone_speech(chat_id, sched.get("text", ""), wav, voice_name=label,
-                     ref_text=ref, voice_meta=meta)
+                     ref_text=ref, voice_meta=meta, actor="schedule")
         send(chat_id, "⏰ Scheduled clone delivered above.")
     except Exception as e:
         log.exception("schedule run failed")
@@ -3397,6 +3439,182 @@ def _unpack_sealed(data):
         return _unpack(unseal(data))
     except Exception:
         return None, None
+
+
+def _ai_snapshot(chat_id):
+    st = chat_settings(chat_id)
+    by_name = {}
+    for e in voice_entries(chat_id):
+        by_name.setdefault(e["name"], []).append(e["lang"] or "default")
+    coll = _active_collect(chat_id)
+    pool = coll.get("pool") or "pending"
+    try:
+        staged = len(load_pool(pool, chat_id)) if pool != "pending" else len(load_pending_pool(chat_id))
+    except Exception:
+        staged = 0
+    return {
+        "voices": by_name,
+        "stacking_on": bool(st.get("stack_on")),
+        "stacking_session": coll or None,
+        "staged_clips": staged,
+        "engine": st.get("engine", "auto"), "lang": st.get("lang"),
+        "style": st.get("style", ""), "quality": st.get("quality", "balanced"),
+        "speed": st.get("speed", 1.0), "autofix": bool(st.get("autofix")),
+        "autotranslate": bool(st.get("autotranslate")),
+        "fallback_voice": st.get("fallback_voice", "am_onyx"),
+        "cost_confirm": st.get("cost_confirm", True),
+        "queued_jobs": len(list_jobs(chat_id)),
+        "last_voice": st.get("last_voice"), "last_text": (st.get("last_text") or "")[:100],
+        "last_engine": st.get("last_engine"),
+        "activity": [f"{a.get('actor')}:{a.get('action')} {a.get('detail', '')}".strip()
+                     for a in (st.get("activity") or [])[-5:]],
+    }
+
+
+def _parse_ai_action(text, chat_id):
+    """Free-form request -> validated action dict, or None (fall back to plain clone)."""
+    try:
+        reply = ai_call([{"role": "system", "content":
+                          "You are the operator AI inside the VoiceClone Telegram bot. "
+                          "You control the bot by choosing ONE action from this whitelist: "
+                          "clone, save_voice, start_stack, finish_stack, cancel_stack, "
+                          "set_stacking, delete_voice, clear_staged, retrain, set_style, "
+                          "set_language, schedule, export_voice, backup, answer.\n"
+                          "SNAPSHOT (current bot state):\n" + json.dumps(_ai_snapshot(chat_id)) + "\n"
+                          "Reply with ONLY one JSON object, no prose:\n"
+                          "{\"action\":\"...\",\"text\":null,\"voice\":null,\"name\":null,"
+                          "\"lang\":null,\"style\":null,\"translate_to\":null,\"on\":null,"
+                          "\"when\":null,\"reply\":null}\n"
+                          "Rules: clone = speak text (voice = saved voice name or null, "
+                          "style/lang/translate_to only if asked). save_voice needs name. "
+                          "delete_voice/clear_staged are destructive (bot will confirm). "
+                          "schedule needs when like 'daily 9:00' or 'in 2h' plus text+voice. "
+                          "Use the SNAPSHOT to answer questions about voices/settings/state "
+                          "via action=answer with reply filled. If the user just wants plain "
+                          "text spoken as-is, use clone with text = their exact words."},
+                         {"role": "user", "content": text}], max_tokens=400)
+    except Exception as e:
+        log.warning("ai action parse failed: %s", err_text(e))
+        return None
+    m = re.search(r"\{.*\}", reply or "", re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except Exception:
+        return None
+    action = str(data.get("action") or "").strip()
+    if action not in ("clone", "save_voice", "start_stack", "finish_stack",
+                      "cancel_stack", "set_stacking", "delete_voice",
+                      "clear_staged", "retrain", "set_style", "set_language",
+                      "schedule", "export_voice", "backup", "answer"):
+        return None
+
+    def _code(key):
+        c = parse_lang_token(str(data.get(key) or ""))
+        return c if c and c != "auto" else None
+
+    return {"action": action,
+            "text": str(data.get("text") or "").strip()[:TEXT_MAX],
+            "voice": valid_name(str(data.get("voice") or "")) if data.get("voice") else None,
+            "name": valid_name(str(data.get("name") or "")) if data.get("name") else None,
+            "lang": _code("lang"), "translate_to": _code("translate_to"),
+            "style": str(data.get("style") or "").strip()[:60] or None,
+            "on": bool(data["on"]) if "on" in data and data.get("on") is not None else None,
+            "when": str(data.get("when") or "").strip()[:40] or None,
+            "reply": str(data.get("reply") or "").strip()[:1500]}
+
+
+def _execute_ai_action(chat_id, act):
+    a = act["action"]
+    if a == "clone":
+        if act.get("text"):
+            do_clone(chat_id, act["text"], voice_name=act.get("voice"),
+                     style_override=act.get("style"), lang_override=act.get("lang"),
+                     translate_to=act.get("translate_to"), actor="ai")
+    elif a == "save_voice":
+        if act.get("name"):
+            save_named(chat_id, act["name"], act.get("lang"), actor="ai")
+        else:
+            send(chat_id, "🤖 What name should I save it under? Use /save <name>.")
+    elif a == "start_stack":
+        arg = " ".join(x for x in (act.get("name") or "", act.get("lang") or "") if x)
+        cmd_stack(chat_id, arg)
+    elif a == "finish_stack":
+        finish_collection(chat_id, actor="ai")
+    elif a == "cancel_stack":
+        cmd_cancel_stack(chat_id, actor="ai")
+    elif a == "set_stacking":
+        on = bool(act.get("on"))
+        _set_stacking(chat_id, on, "ai")
+        send(chat_id, f"🧩 Stacking {'ON' if on else 'OFF'} (set by AI).")
+    elif a == "delete_voice":
+        if act.get("name"):
+            cmd_forget(chat_id, act["name"], actor="ai")
+        else:
+            send(chat_id, "🤖 Which voice should I delete? /voices lists them.")
+    elif a == "clear_staged":
+        cmd_forget(chat_id, "", actor="ai")
+    elif a == "retrain":
+        nm = act.get("name") or act.get("voice")
+        if not nm:
+            send(chat_id, "🤖 Which voice should I retrain? /voices lists them.")
+        elif stacking_on(chat_id):
+            update_setting(chat_id,
+                           collect={"pool": pool_key_for(nm, act.get("lang")),
+                                    "name": nm, "lang": act.get("lang"),
+                                    "action": "retrain", "clip_ids": []},
+                           await_name=None)
+            send(chat_id, f"🧩 Send clip(s) to re-train `/{nm}`, then /done "
+                          "(or tap ✅ Done).")
+        else:
+            update_setting(chat_id, retrain=nm, retrain_lang=act.get("lang"),
+                           collect=None, await_name=None)
+            send(chat_id, f"🎙 Send ONE new voice note to re-train `/{nm}` "
+                          "(stacking OFF — /stackmode on stacks many).")
+    elif a == "set_style":
+        style = act.get("style") or ""
+        if style.lower() == "off":
+            update_setting(chat_id, style="")
+            send(chat_id, "🎭 Style cleared (set by AI).")
+        elif style:
+            update_setting(chat_id, style=style[:60])
+            _log_activity(chat_id, "ai", "set_style", style[:60])
+            send(chat_id, f"🎭 Style set to “{style}” (by AI).")
+    elif a == "set_language":
+        cmd_lang(chat_id, act.get("lang") or "auto")
+    elif a == "schedule":
+        if act.get("when") and act.get("text"):
+            cmd_schedule(chat_id, f"{act['when']} {act.get('voice') or '-'} {act['text']}",
+                         actor="ai")
+        else:
+            send(chat_id, "🤖 I need a time like 'daily 9:00' or 'in 2h', a voice, and the text.")
+    elif a == "export_voice":
+        if act.get("name"):
+            cmd_export(chat_id, act["name"])
+        else:
+            send(chat_id, "🤖 Which voice should I export? /voices lists them.")
+    elif a == "backup":
+        cmd_backup(chat_id)
+    elif a == "answer":
+        send(chat_id, act.get("reply") or
+             "🤖 I can clone text in saved voices, stack recordings, set "
+             "styles/languages, schedule clones, export voices and back up. "
+             "Try: \"rahul voice me whisper karke happy birthday bolo\"")
+
+
+def cmd_activity(chat_id):
+    act = chat_settings(chat_id).get("activity") or []
+    if not act:
+        send(chat_id, "📜 No activity yet — clones, saves and settings you change will appear here.")
+        return
+    lines = ["📜 *Recent activity*", ""]
+    for a in reversed(act):
+        when = time.strftime("%H:%M", time.localtime(a.get("ts", 0)))
+        icon = "🤖" if a.get("actor") == "ai" else "⏳" if a.get("actor") == "queue" else "👤"
+        detail = f" {a['detail']}" if a.get("detail") else ""
+        lines.append(f"{when} {icon} {a.get('action', '')}{detail}")
+    send(chat_id, "\n".join(lines))
 
 
 def cmd_export(chat_id, arg):
@@ -3712,10 +3930,90 @@ def cmd_voices(chat_id):
          markup={"inline_keyboard": rows} if rows else None)
 
 
-def cmd_forget(chat_id, arg):
+def _log_activity(chat_id, actor, action, detail=""):
+    try:
+        act = list(chat_settings(chat_id).get("activity") or [])
+        act.append({"ts": int(time.time()), "actor": actor, "action": action,
+                    "detail": str(detail)[:120]})
+        update_setting(chat_id, activity=act[-20:])
+    except Exception:
+        pass
+
+
+def _trash_prune():
+    if not os.path.isdir(TRASH_DIR):
+        return
+    cutoff = time.time() - 7 * 86400
+    for fn in os.listdir(TRASH_DIR):
+        if not fn.endswith(".enc"):
+            continue
+        meta, _w = _unpack(load_blob(os.path.join(TRASH_DIR, fn)))
+        if meta and float(meta.get("trash_ts") or 0) < cutoff:
+            try:
+                os.remove(os.path.join(TRASH_DIR, fn))
+            except OSError:
+                pass
+
+
+def _trash_pack(entries):
+    """Seal deleted items into state/trash/ as one undoable group. -> group id."""
+    if not entries:
+        return None
+    _trash_prune()
+    gid = str(time.time_ns())
+    now = time.time()
+    for i, e in enumerate(entries):
+        meta = dict(e["meta"], trash_group=gid, trash_ts=now, kind=e["kind"],
+                    name=e.get("name"), lang=e.get("lang"),
+                    pool=e.get("pool"), cid=e.get("cid"))
+        save_blob(os.path.join(TRASH_DIR, f"{gid}_{i}.enc"), _pack(meta, e["wav"]))
+    return gid
+
+
+def _trash_restore(gid, chat_id):
+    count = 0
+    if not os.path.isdir(TRASH_DIR):
+        return 0
+    for fn in sorted(os.listdir(TRASH_DIR)):
+        if not fn.startswith(gid + "_") or not fn.endswith(".enc"):
+            continue
+        meta, wav = _unpack(load_blob(os.path.join(TRASH_DIR, fn)))
+        if wav is None or meta is None or meta.get("chat") != chat_id:
+            continue
+        clean = {k: v for k, v in meta.items()
+                 if k not in ("trash_group", "trash_ts", "kind", "pool", "cid")}
+        if meta.get("kind") == "voice":
+            save_voice(meta["name"], wav, clean, lang=meta.get("lang"))
+            count += 1
+        elif meta.get("kind") == "clip":
+            save_clip(meta["pool"], wav, clean, cid=meta.get("cid"))
+            count += 1
+        try:
+            os.remove(os.path.join(TRASH_DIR, fn))
+        except OSError:
+            pass
+    return count
+
+
+def _undo_markup(gid):
+    return {"inline_keyboard": [[{"text": "↩️ Undo delete",
+                                  "callback_data": f"vc_undo_{gid}"}]]} if gid else None
+
+
+def cmd_forget(chat_id, arg, actor="you"):
     tokens = (arg or "").strip().lower().split()
     if tokens and tokens[0] == "all":
         entries = voice_entries(chat_id)
+        _trash = []
+        for e in entries:
+            _m, _w = load_voice(e["name"], e["lang"])
+            if _w is not None:
+                _trash.append({"kind": "voice", "name": e["name"], "lang": e["lang"],
+                               "meta": _m, "wav": _w})
+        for _c in load_pending_pool(chat_id):
+            _trash.append({"kind": "clip", "pool": "pending", "cid": _c["id"],
+                           "meta": _c["meta"], "wav": _c["wav"]})
+        _gid = _trash_pack(_trash)
         for e in entries:
             delete_voice(e["name"], e["lang"])
         clear_pending()
@@ -3723,7 +4021,8 @@ def cmd_forget(chat_id, arg):
                        last_voice=None, last_text=None, last_clone=None,
                        expected_text=None)
         send(chat_id, f"🗑 Wiped {len(entries)} saved voice file(s) + staged voice. "
-                      "History kept (/history).")
+                      "History kept (/history).", markup=_undo_markup(_gid))
+        _log_activity(chat_id, actor, "delete_all_voices", f"{len(entries)} voices")
         return
     if tokens:
         name = valid_name(tokens[0])
@@ -3735,21 +4034,42 @@ def cmd_forget(chat_id, arg):
             send(chat_id, f"❌ No voice `/{tokens[0]}`.")
             return
         if lang:
+            _m, _w = load_voice(name, lang)
+            _gid = _trash_pack([{"kind": "voice", "name": name, "lang": lang,
+                                 "meta": _m, "wav": _w}]) if _w is not None else None
             if delete_voice(name, lang):
-                send(chat_id, f"🗑 `/{name}` ({LANG_CODES.get(lang, lang)} variant) deleted.")
+                send(chat_id, f"🗑 `/{name}` ({LANG_CODES.get(lang, lang)} variant) deleted.",
+                     markup=_undo_markup(_gid))
+                _log_activity(chat_id, actor, "delete_voice", f"{name} ({lang})")
             else:
                 send(chat_id, f"❌ No `/{name}` {LANG_CODES.get(lang, lang)} variant.")
             return
+        _trash = []
+        for e in voice_entries(chat_id):
+            if e["name"] == name:
+                _m, _w = load_voice(name, e["lang"])
+                if _w is not None:
+                    _trash.append({"kind": "voice", "name": name, "lang": e["lang"],
+                                   "meta": _m, "wav": _w})
+        _gid = _trash_pack(_trash)
         n = 0
         for e in voice_entries(chat_id):
             if e["name"] == name and delete_voice(name, e["lang"]):
                 n += 1
-        send(chat_id, f"🗑 `/{name}` deleted ({n} file(s))." if n else f"❌ No voice `/{name}`.")
+        send(chat_id, f"🗑 `/{name}` deleted ({n} file(s))." if n else f"❌ No voice `/{name}`.",
+             markup=_undo_markup(_gid) if n else None)
+        if n:
+            _log_activity(chat_id, actor, "delete_voice", name)
         return
+    _trash = [{"kind": "clip", "pool": "pending", "cid": c["id"],
+               "meta": c["meta"], "wav": c["wav"]} for c in load_pending_pool(chat_id)]
+    _gid = _trash_pack(_trash)
     clear_pending()
     update_setting(chat_id, await_name=None)
     send(chat_id, "🗑 Staged voice cleared. Named voices untouched "
-                  "(/forget <name> · /forget <name> <lang> · /forget all).")
+                  "(/forget <name> · /forget <name> <lang> · /forget all).",
+         markup=_undo_markup(_gid))
+    _log_activity(chat_id, actor, "clear_staged", f"{len(_trash)} clip(s)")
 
 
 def cmd_rename(chat_id, arg):
@@ -3878,7 +4198,7 @@ def cmd_storage(chat_id):
 
 def cmd_status(chat_id):
     meta, _ = load_pending()
-    lines = []
+    lines = [f"🎙 VoiceClone v{VERSION}"]
     if meta:
         left = int(PENDING_TTL_SECS - (time.time() - float(meta.get("ts", 0))))
         lines.append(f"🎙 Staged voice: {meta.get('dur', '?')} s composite "
@@ -4171,6 +4491,23 @@ STYLE_MARKUP = {"inline_keyboard": [
     [{"text": f"🎭 {k}", "callback_data": f"vc_style_{k}"} for k in pair]
     for pair in (list(STYLE_PRESETS)[i:i + 2] for i in range(0, len(STYLE_PRESETS), 2))
 ]}
+REPLY_KEYBOARD = {"keyboard": [
+    [{"text": "🎙 New voice"}, {"text": "💬 Clone text"}],
+    [{"text": "🎙 Voices"}, {"text": "⚙️ Settings"}],
+    [{"text": "📊 Status"}, {"text": "🧩 Stack clips"}],
+    [{"text": "⏰ Schedule"}, {"text": "💾 Storage"}],
+], "resize_keyboard": True, "one_time_keyboard": False}
+REPLY_LABELS = {
+    "🎙 New voice": "new_voice", "💬 Clone text": "clone_text",
+    "🎙 Voices": "voices", "⚙️ Settings": "settings",
+    "📊 Status": "status", "🧩 Stack clips": "stack",
+    "⏰ Schedule": "schedule", "💾 Storage": "storage",
+}
+ONB_LANG_MARKUP = {"inline_keyboard": [[
+    {"text": "🇬🇧 English", "callback_data": "vc_onb_en"},
+    {"text": "🇮🇳 Hindi", "callback_data": "vc_onb_hi"},
+    {"text": "🇮🇳 Hinglish", "callback_data": "vc_onb_hinglish"},
+]]}
 MAIN_MARKUP = {"inline_keyboard": [
     [{"text": "🎓 Teach a voice", "callback_data": "vc_menu_script"},
      {"text": "🎙 My voices", "callback_data": "vc_menu_voices"}],
@@ -4196,9 +4533,10 @@ def _voice_markup(name):
     ]}
 
 
-def _set_stacking(chat_id, on):
+def _set_stacking(chat_id, on, actor="you"):
     if on:
         update_setting(chat_id, stack_on=True)
+        _log_activity(chat_id, actor, "stack_on", "")
         return
     coll = _active_collect(chat_id)
     pool = coll.get("pool") or "pending"
@@ -4209,6 +4547,7 @@ def _set_stacking(chat_id, on):
             delete_clip(pool, cid)
     update_setting(chat_id, stack_on=False, collect=None, train_mode=None,
                    retrain=None, retrain_lang=None, await_name=None)
+    _log_activity(chat_id, actor, "stack_off", "")
 
 
 def cmd_settings(chat_id):
@@ -4289,6 +4628,7 @@ def cmd_engine(chat_id, arg):
     a = (arg or "").strip().lower()
     if a in ("auto", "gpu", "cpu"):
         update_setting(chat_id, engine=a)
+        _log_activity(chat_id, "you", "set_engine", a)
         desc = {"auto": "GPU first, CPU fallback workflow when quota-busy, then queue",
                 "gpu": "GPU Space only — quota failures queue, no CPU fallback, no stock voice",
                 "cpu": "CPU OmniVoice workflow first (slow, quota-free), GPU unused"}[a]
@@ -4532,6 +4872,19 @@ def cmd_costconfirm(chat_id, arg):
         send(chat_id, "Usage: /costconfirm on|off")
 
 
+def cmd_onboard(chat_id):
+    onb = chat_settings(chat_id).get("onboarding") or {}
+    if onb.get("done"):
+        send(chat_id, "🎉 Setup already complete — here's everything:", markup=MAIN_MARKUP)
+        send(chat_id, HELP, markup=MAIN_MARKUP)
+        return
+    update_setting(chat_id, onboarding={"step": 1, "lang": None, "done": False})
+    send(chat_id, "👋 *Welcome to VoiceClone — quick setup (step 1 of 4)*\n\n"
+                  "First: which language will you record in?\n"
+                  "Tap a language — I'll give you a matching text to read aloud.",
+         markup=ONB_LANG_MARKUP)
+
+
 def dispatch_callback(cb):
     data = cb.get("data", "")
     chat_id = (cb.get("message") or {}).get("chat", {}).get("id", 0)
@@ -4583,13 +4936,22 @@ def dispatch_callback(cb):
             coll = _active_collect(chat_id)
             dpool = coll.get("pool") or "pending"
             if dpool == "pending":
+                _trash = [{"kind": "clip", "pool": "pending", "cid": c["id"],
+                           "meta": c["meta"], "wav": c["wav"]}
+                          for c in load_pending_pool(chat_id)]
+                _gid = _trash_pack(_trash)
                 clear_pending()
             else:
+                _ids = set(coll.get("clip_ids") or [])
+                _trash = [{"kind": "clip", "pool": dpool, "cid": c["id"],
+                           "meta": c["meta"], "wav": c["wav"]}
+                          for c in load_pool(dpool, chat_id) if c["id"] in _ids]
+                _gid = _trash_pack(_trash)
                 for cid in coll.get("clip_ids") or []:
                     delete_clip(dpool, cid)
             update_setting(chat_id, collect=None, await_name=None, train_mode=None,
                            retrain=None, retrain_lang=None)
-            send(chat_id, "🗑 Discarded.")
+            send(chat_id, "🗑 Discarded.", markup=_undo_markup(_gid))
         elif data.startswith("vc_script_"):
             send_script(chat_id, data[len("vc_script_"):])
         elif data.startswith("vc_menu_"):
@@ -4665,8 +5027,12 @@ def dispatch_callback(cb):
             if not (1 <= idx <= len(clips)):
                 send(chat_id, "⌛ That clip is gone — /pool to refresh.")
             elif is_del:
-                delete_clip(poolkey, clips[idx - 1]["id"])
-                send(chat_id, f"🗑 Clip {idx} deleted from the pool.")
+                _clip = clips[idx - 1]
+                _gid = _trash_pack([{"kind": "clip", "pool": poolkey, "cid": _clip["id"],
+                                     "meta": _clip["meta"], "wav": _clip["wav"]}])
+                delete_clip(poolkey, _clip["id"])
+                send(chat_id, f"🗑 Clip {idx} deleted from the pool.",
+                     markup=_undo_markup(_gid))
                 cmd_pool(chat_id, poolkey.split("__")[0])
             else:
                 clip = clips[idx - 1]
@@ -4754,6 +5120,33 @@ def dispatch_callback(cb):
         elif data == "vc_link_no":
             update_setting(chat_id, pending_link=None)
             send(chat_id, "🛑 Link training cancelled.")
+        elif data == "vc_ai_yes":
+            act = chat_settings(chat_id).get("pending_ai") or {}
+            if not act.get("action"):
+                send(chat_id, "⌛ That AI action expired — ask again.")
+            else:
+                update_setting(chat_id, pending_ai=None)
+                _execute_ai_action(chat_id, act)
+        elif data == "vc_ai_no":
+            update_setting(chat_id, pending_ai=None)
+            send(chat_id, "🛑 AI action cancelled — nothing changed.")
+        elif data.startswith("vc_undo_"):
+            gid = data[len("vc_undo_"):]
+            n = _trash_restore(gid, chat_id)
+            if n:
+                _log_activity(chat_id, "you", "undo_delete", f"{n} item(s)")
+                send(chat_id, f"↩️ Restored {n} item(s). /voices to check.")
+            else:
+                send(chat_id, "⌛ Nothing left to undo (already restored or past 7 days).")
+        elif data.startswith("vc_onb_"):
+            code = data[len("vc_onb_"):]
+            kind = {"en": "short", "hi": "hi", "hinglish": "hinglish"}.get(code, "short")
+            lang = {"en": "en", "hi": "hi", "hinglish": "hi"}.get(code, "en")
+            update_setting(chat_id, onboarding={"step": 2, "lang": lang, "done": False},
+                           lang=lang)
+            send_script(chat_id, kind)
+            send(chat_id, "🎓 Step 2 of 4: record yourself reading that text "
+                          "(quiet room, phone close) and send it here.")
         elif data == "vc_like":
             st = chat_settings(chat_id)
             lc = st.get("last_clone") or {}
@@ -4866,7 +5259,15 @@ def dispatch(msg):
             if uid not in ALLOWED:
                 log.warning("BLOCKED cmd=%s uid=%s", cmd, uid)
                 return
-            send(chat_id, HELP, markup=MAIN_MARKUP)
+            _st0 = chat_settings(chat_id)
+            _onb = _st0.get("onboarding") or {}
+            _fresh = (not _onb.get("done") and not voice_entries(chat_id)
+                      and not _st0.get("history") and not _st0.get("last_text"))
+            if _fresh and cmd == "/start":
+                cmd_onboard(chat_id)
+            else:
+                send(chat_id, HELP, markup=MAIN_MARKUP)
+            send(chat_id, "🎛 Menu — tap a button:", markup=REPLY_KEYBOARD)
             return
         if setup_phase or uid not in ALLOWED:
             log.warning("BLOCKED cmd=%s uid=%s", cmd, uid)
@@ -5103,6 +5504,39 @@ def dispatch(msg):
                                   "This REPLACES all current sealed state.")
             elif cmd == "/fromlink":
                 cmd_fromlink(chat_id, arg)
+            elif cmd == "/gpu":
+                cmd_gpu(chat_id)
+            elif cmd == "/engine":
+                cmd_engine(chat_id, arg)
+            elif cmd == "/ai":
+                cmd_ai(chat_id, arg)
+            elif cmd == "/chatmode":
+                cmd_chatmode(chat_id, arg)
+            elif cmd == "/coach":
+                cmd_coach(chat_id, arg)
+            elif cmd == "/costconfirm":
+                cmd_costconfirm(chat_id, arg)
+            elif cmd == "/export":
+                cmd_export(chat_id, arg)
+            elif cmd == "/backup":
+                cmd_backup(chat_id)
+            elif cmd == "/import":
+                if replied_zip:
+                    handle_import(msg, chat_id, source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "📦 Send the bundle .zip with caption /import, "
+                                  "or reply to a .zip with /import.")
+            elif cmd == "/restore":
+                if replied_zip:
+                    handle_restore(msg, chat_id, source_msg=msg.get("reply_to_message"))
+                else:
+                    send(chat_id, "💾 Send the backup .zip with caption /restore, "
+                                  "or reply to a .zip with /restore. "
+                                  "This REPLACES all current state.")
+            elif cmd == "/activity":
+                cmd_activity(chat_id)
+            elif cmd in ("/onboard", "/wizard"):
+                cmd_onboard(chat_id)
             elif cmd == "/status":
                 cmd_status(chat_id)
             elif cmd == "/jobs":
@@ -5162,6 +5596,34 @@ def dispatch(msg):
         return
     try:
         st = chat_settings(chat_id)
+        _label = REPLY_LABELS.get(text)
+        if _label:
+            if _label == "new_voice":
+                send_script(chat_id, "")
+            elif _label == "clone_text":
+                update_setting(chat_id, await_clone=True)
+                send(chat_id, "✏️ Send the text to speak now "
+                              "(in your staged/last voice):")
+            elif _label == "voices":
+                cmd_voices(chat_id)
+            elif _label == "settings":
+                cmd_settings(chat_id)
+            elif _label == "status":
+                cmd_status(chat_id)
+            elif _label == "stack":
+                if stacking_on(chat_id):
+                    cmd_stack(chat_id, "")
+                else:
+                    send(chat_id, "🧩 Stacking is OFF — /stackmode on to enable multi-clip learning.")
+            elif _label == "schedule":
+                cmd_schedule(chat_id, "")
+            elif _label == "storage":
+                cmd_storage(chat_id)
+            return
+        if st.get("await_clone"):
+            update_setting(chat_id, await_clone=None)
+            do_clone(chat_id, text)
+            return
         if st.get("await_voice"):
             _vn = st["await_voice"]
             update_setting(chat_id, await_voice=None)
@@ -5180,12 +5642,16 @@ def dispatch(msg):
             handle_reference(msg, chat_id, caption=text,
                              source_msg=msg.get("reply_to_message"))
         elif st.get("chatmode") and _local_intent_hint(text, chat_id):
-            intent = _parse_clone_intent(text)
-            if intent:
-                do_clone(chat_id, intent["text"], voice_name=intent.get("voice"),
-                         style_override=intent.get("style"),
-                         lang_override=intent.get("lang"),
-                         translate_to=intent.get("translate_to"))
+            act = _parse_ai_action(text, chat_id)
+            if act:
+                if act["action"] in ("delete_voice", "clear_staged"):
+                    update_setting(chat_id, pending_ai=act)
+                    what = (f"delete voice `/{act.get('name')}`" if act["action"] == "delete_voice"
+                            else "clear the staged voice/clips")
+                    send(chat_id, f"🤖 AI wants to {what}. Proceed?",
+                         markup=AI_CONFIRM_MARKUP)
+                else:
+                    _execute_ai_action(chat_id, act)
             else:
                 do_clone(chat_id, text)
         else:
@@ -5227,8 +5693,8 @@ def main():
     assert TOKEN, "TELEGRAM_BOT_TOKEN missing"
     assert os.path.exists(KEY_PUB), f"missing {KEY_PUB}"
     offset = 0
-    log.info("voiceclone v3 up | allowed=%s | space=%s | run_secs=%s",
-             ALLOWED or "SETUP-MODE", SPACE, RUN_SECS or "∞")
+    log.info("voiceclone %s up | allowed=%s | space=%s | run_secs=%s",
+             VERSION, ALLOWED or "SETUP-MODE", SPACE, RUN_SECS or "∞")
     start = time.time()
     while True:
         if RUN_SECS and time.time() - start > RUN_SECS:
@@ -5238,6 +5704,7 @@ def main():
         try:
             maybe_process_queue()
             maybe_process_schedules()
+            maybe_process_practice()
             maybe_process_practice()
         except Exception as e:
             log.warning("queue/schedule process check failed: %s", err_text(e))
