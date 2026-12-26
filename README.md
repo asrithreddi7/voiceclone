@@ -80,6 +80,18 @@ carried over as far as the model allows.
 - 🔄 `/restart` cleanly restarts the bot process (settings/state already
   sealed; the workflow relaunch a fresh slice) · `/stackmode on|off` the
   stacking toggle described above.
+- ⏳ **Quota-proof queue:** when the HF engine is GPU-quota/session busy, the
+  clone is sealed into `state/jobs/` and **auto-retries every slice**
+  (backoff 5m→60m, never expires on quota) until it succeeds and delivers
+  itself. `/jobs`, `/canceljob <id>`, `/clearjobs`. Before queueing, one
+  step-down retry at 16 steps may fit a smaller quota slice.
+- 🔊 **No-HF emergency fallback:** Kokoro-82M runs on the GitHub runner CPU
+  (model cached in Actions) and speaks English texts instantly in a stock
+  voice while the real clone queues — clearly labelled, `/fallback off`
+  disables, `/fallback af_heart|am_michael|bm_george…` chooses the voice.
+  (A second Space on the same HF account shares the same ZeroGPU quota, so
+  it is not a fallback; third-party public Spaces would leak voice
+  recordings to strangers' servers — deliberately not used.)
 - 📜 `/history` + `/redo <n>`, `/repeat`, `/batch` (.txt file → zip of voice
   notes), reply-to-a-voice-note cloning, file+caption one-shot cloning.
 
@@ -191,6 +203,18 @@ STATE (must survive the 5-minute slices)
   Training aggregates speech runs across a pool's clips (round-robin by clip,
   ~30 s composite) — true weight fine-tuning is NOT possible on free CPU
   runners / zero-shot models, aggregation is the intended method.
+- state/jobs/<id>.enc = sealed quota-retry jobs (meta: chat, ts, text,
+  voice_name, ref_text, params_override, voice_meta, attempts, next_try,
+  last_error + the reference wav snapshot). Quota failures never expire;
+  backoff 5m doubling to 60m; the poll loop starts ONE due job per slice
+  in the worker pool; success deletes the job and delivers the voice note
+  plus a ready notice; non-quota errors delete after 3 attempts.
+  /jobs lists, /canceljob <idsuffix> and /clearjobs remove.
+  FALLBACK LADDER on quota error: (1) retry chunk at 16 steps, (2) enqueue
+  job (steps preset to 16), (3) Kokoro-82M on runner CPU speaks English
+  instantly in a stock voice (kokoro-onnx, models cached via actions/cache
+  kokoro-models/, clearly labelled NOT the clone; /fallback off|voice).
+  Only (3) is quota-independent; (1)-(2) still need the Space eventually.
 - state/meta.enc = SealedBox(json settings per chat: speed, quality, style,
   lang, pronunciations, pronounce_voice, best, autofix, history,
   last_text/last_voice/last_clone, await_name, retrain(+lang), train_mode,
@@ -214,7 +238,8 @@ BOT BEHAVIOUR
   /speed /style /quality /polish /autofix /sayas <style>: <text>
   /clone <text> /to <lang> <text> /autotranslate [on|off|<lang>]
   /stack [name] [lang] /collect /add <name> /done /cancelstack /pool <name>
-  /stackmode [on|off] /stacking /restart
+  /stackmode [on|off] /stacking /restart /jobs /canceljob <id> /clearjobs
+  /fallback [voice|off]
   /history /redo <n> /repeat /batch (caption on .txt file)
 - Voice intake: voice note, audio file/document, or replying to one with text.
   File+caption clones the caption immediately. After staging, send inline
@@ -347,7 +372,7 @@ DEPLOY (step by step, verify each)
 
 DELIVERABLES
 bot.py (single file), requirements.txt (requests, pynacl,
-faster-whisper), .github/workflows/voiceclone.yml, state/key.pub,
+faster-whisper, kokoro-onnx), .github/workflows/voiceclone.yml, state/key.pub,
 .gitignore, README with this prompt included. Final summary: what
 works (with the test evidence), what remains model-limited (accent
 transfer across languages, exact timing), and the exact manual steps

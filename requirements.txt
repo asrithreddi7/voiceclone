@@ -1,3 +1,4 @@
 requests>=2.31
 pynacl>=1.5
 faster-whisper>=1.0
+kokoro-onnx>=0.4

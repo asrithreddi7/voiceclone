@@ -33,6 +33,12 @@ jobs:
           path: ~/.cache/huggingface/hub
           key: voiceclone-whisper-base-v1
           restore-keys: voiceclone-whisper-base-
+      - name: Cache Kokoro fallback model
+        uses: actions/cache@v4
+        with:
+          path: kokoro-models
+          key: kokoro-v1.0-onnx-v1
+          restore-keys: kokoro-v1.0-onnx-
       - name: Run bot (5 min slice)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

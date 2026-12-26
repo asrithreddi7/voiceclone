@@ -79,7 +79,15 @@ PENDING_ENC = os.path.join(STATE_DIR, "pending.enc")
 LEGACY_REF_ENC = os.path.join(STATE_DIR, "ref.enc")   # v1 state, migrated on load
 VOICES_DIR = os.path.join(STATE_DIR, "voices")
 CLIPS_DIR = os.path.join(STATE_DIR, "clips")   # multi-audio pools: clips/<pool>/<id>.enc
+JOBS_DIR = os.path.join(STATE_DIR, "jobs")     # sealed retry-queue job snapshots
 POOL_MAX_CLIPS = 20
+QUEUE_MAX_PER_CHAT = 5
+KOKORO_DIR = os.environ.get("KOKORO_DIR", "kokoro-models")
+KOKORO_FILES = {
+    "kokoro-v1.0.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+    "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+}
+KOKORO_VOICE_RE = re.compile(r"^[ab][fm]_[a-z0-9]+$")
 META_ENC = os.path.join(STATE_DIR, "meta.enc")
 RUN_SECS = int(os.environ.get("RUN_SECS", "0"))   # >0: exit after N seconds (slice mode)
 
@@ -99,7 +107,7 @@ RESERVED = {"start", "help", "clone", "say", "sayas", "polish", "autofix",
             "quality", "repeat", "history", "redo", "batch", "lang",
             "pronounce", "mode", "to", "autotranslate", "stack", "collect",
             "add", "done", "cancelstack", "pool", "stackmode", "stacking",
-            "restart"}
+            "restart", "jobs", "canceljob", "clearjobs", "fallback"}
 
 # Language codes -> exact labels the VoiceStudio Space dropdown accepts
 # (verified against /gradio_api/info: 647 languages incl. these).
@@ -401,6 +409,8 @@ Reply to someone's voice note with your text = clones that voice.
 • `/lang hi|te|ta|en|auto` — language for your clones (auto = detect)
 • `/to hi <text>` — translate to Hindi, then speak it in the voice
 • `/autotranslate on` — auto-translate other-language texts to your /lang
+• `/fallback am_onyx|off` — if the voice engine is quota-busy, English
+  texts are spoken instantly in a local stock voice while your clone queues
 • `/pronounce schedule=sked-jool` — teach YOUR pronunciation of a word
   (add a voice: `/pronounce rahul.schedule=sked-jool`)
 • `/style whispering|excited|calm…` — delivery mood for future clones
@@ -413,6 +423,8 @@ Your speaking pace & pauses are measured and matched automatically.
 
 ━━━━━━━━━━━━━━━
 *5 · HANDY EXTRAS* 🧰
+• `/jobs` — clones waiting for engine quota (auto-retry) ·
+  `/canceljob <id>` cancels one
 • `/history` then `/redo <n>` — repeat an old clone · `/repeat` — last one again
 • `/batch` — caption a .txt file: get a zip of voice notes back
 • `/stackmode on|off` — stacking toggle (see section 1)
@@ -1583,11 +1595,13 @@ def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
                 ref_text="", language="Auto", retries=3):
     """12-input studio contract — must match voicestudio-space/app.py + voice.py."""
     auth = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
-    body = json.dumps({"data": [text, language or "Auto", fd, ref_text or "", instruct or "",
-                                int(steps), float(guidance), True, float(speed),
-                                None, True, True]}).encode()
     last = None
+    steps_eff = int(steps)
+    stepped_down = False
     for attempt in range(retries):
+        body = json.dumps({"data": [text, language or "Auto", fd, ref_text or "", instruct or "",
+                                    steps_eff, float(guidance), True, float(speed),
+                                    None, True, True]}).encode()
         try:
             r = requests.post(SPACE + "/gradio_api/call/studio", data=body,
                               headers={**auth, "Content-Type": "application/json"}, timeout=60)
@@ -1632,13 +1646,238 @@ def space_clone(text, fd, speed=1.0, steps=32, guidance=2.0, instruct="",
             es = str(e).lower()
             if any(h in es for h in ("quota", "402", "gpu", "429", "rate limit",
                                      "session", "unavailable")):
+                if steps_eff > 16 and not stepped_down:
+                    # fewer GPU-seconds may fit the remaining quota slice
+                    stepped_down = True
+                    steps_eff = 16
+                    log.info("quota at %s steps; stepping down to 16 and retrying", steps)
+                    continue
                 raise RuntimeError(
                     "voice engine GPU quota/session used up right now (shared "
-                    "with the video pipelines) — wait a few minutes or try "
-                    "again in a few hours") from e
+                    "with the video pipelines) — queued for automatic retry") from e
             if attempt + 1 < retries:
                 time.sleep(4 * (attempt + 1))
     raise RuntimeError(err_text(last) if last is not None else "voice engine failed without details")
+
+
+# ---------------------------------------------------------------- Kokoro emergency fallback (no HF)
+_KOKORO = {"model": None}
+_KOKORO_LOCK = threading.Lock()
+
+
+def _ensure_kokoro_files():
+    os.makedirs(KOKORO_DIR, exist_ok=True)
+    for name, url in KOKORO_FILES.items():
+        p = os.path.join(KOKORO_DIR, name)
+        if os.path.exists(p) and os.path.getsize(p) > 1_000_000:
+            continue
+        tmp = p + ".part"
+        with requests.get(url, stream=True, timeout=300) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+        os.replace(tmp, p)
+
+
+def kokoro_say(text, voice="am_onyx"):
+    """English stock-voice speech on the runner CPU (Kokoro-82M, Apache-2.0).
+
+    Emergency fallback only — NOT a clone. Used while the HF engine is
+    quota-busy; the real clone stays queued. Returns 24 kHz wav bytes.
+    """
+    if not KOKORO_VOICE_RE.match(voice or ""):
+        voice = "am_onyx"
+    with _KOKORO_LOCK:
+        if _KOKORO["model"] is None:
+            _ensure_kokoro_files()
+            from kokoro_onnx import Kokoro
+            _KOKORO["model"] = Kokoro(os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"),
+                                      os.path.join(KOKORO_DIR, "voices-v1.0.bin"))
+        model = _KOKORO["model"]
+    import numpy as np
+    lang = "en-gb" if voice.startswith("b") else "en-us"
+    outs, sr = [], SR
+    for chunk in split_chunks(normalize_text(text)):
+        samples, sr = model.create(chunk, voice=voice, speed=1.0, lang=lang)
+        outs.append(np.asarray(samples, dtype=np.float32))
+    if not outs:
+        raise RuntimeError("fallback voice produced no audio")
+    y = np.concatenate(outs) if len(outs) > 1 else outs[0]
+    peak = float(np.abs(y).max()) if len(y) else 0.0
+    if peak > 0:
+        y = y / peak * 0.9
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(sr))
+        w.writeframes((np.clip(y, -1, 1) * 32767).astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
+def cmd_fallback(chat_id, arg):
+    a = (arg or "").strip().lower()
+    cur = chat_settings(chat_id).get("fallback_voice", "am_onyx")
+    if not a:
+        state = "OFF" if cur == "off" else f"ON (voice {cur})"
+        send(chat_id, f"🔊 Emergency fallback voice: {state}\n"
+                      "When the clone engine is quota-busy, English texts are "
+                      "spoken immediately in this stock voice while your real "
+                      "clone waits in the queue (/jobs).\n"
+                      "/fallback off · /fallback am_onyx|af_heart|am_michael|bm_george…")
+        return
+    if a in ("off", "none"):
+        update_setting(chat_id, fallback_voice="off")
+        send(chat_id, "🔊 Fallback voice OFF — quota-busy clones only queue, nothing speaks immediately.")
+        return
+    if KOKORO_VOICE_RE.match(a):
+        update_setting(chat_id, fallback_voice=a)
+        send(chat_id, f"🔊 Fallback voice set: {a} (stock voice, English only, used only when the engine is busy).")
+        return
+    send(chat_id, "❌ Unknown voice — try am_onyx, af_heart, am_michael, bm_george, bf_emma… or /fallback off")
+
+
+# ---------------------------------------------------------------- quota retry queue
+QUOTA_HINTS = ("quota", "402", "gpu", "429", "rate limit", "session", "unavailable")
+
+
+def _is_quota_error(e):
+    s = str(e).lower()
+    return any(h in s for h in QUOTA_HINTS)
+
+
+def _job_path(jid):
+    return os.path.join(JOBS_DIR, f"{jid}.enc")
+
+
+def list_jobs(chat_id=None):
+    out = []
+    if os.path.isdir(JOBS_DIR):
+        for fn in sorted(os.listdir(JOBS_DIR)):
+            if not fn.endswith(".enc"):
+                continue
+            meta, _wav = _unpack(load_blob(os.path.join(JOBS_DIR, fn)))
+            if meta and (chat_id is None or meta.get("chat") == chat_id):
+                meta["_id"] = fn[:-4]
+                out.append(meta)
+    out.sort(key=lambda m: float(m.get("ts", 0)))
+    return out
+
+
+def enqueue_job(chat_id, text, wav, voice_name, ref_text, params_override, voice_meta):
+    if len(list_jobs(chat_id)) >= QUEUE_MAX_PER_CHAT:
+        return None
+    jid = str(time.time_ns())
+    meta = {"chat": chat_id, "ts": time.time(), "text": text[:TEXT_MAX],
+            "voice_name": voice_name, "ref_text": ref_text or "",
+            "params_override": params_override or {},
+            "voice_meta": voice_meta or {},
+            "attempts": 0, "next_try": time.time() + 300,
+            "last_error": "GPU quota/session busy"}
+    save_blob(_job_path(jid), _pack(meta, wav))
+    return jid
+
+
+def delete_job(jid):
+    try:
+        os.remove(_job_path(jid))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _reschedule_job(jid, meta, wav, attempts, delay, error):
+    meta = dict(meta, attempts=attempts, next_try=time.time() + delay,
+                last_error=err_text(error)[:200])
+    meta.pop("_id", None)
+    save_blob(_job_path(jid), _pack(meta, wav))
+
+
+_JOB_RUNNING = {"on": False}
+
+
+def _run_job(jid):
+    try:
+        meta, wav = _unpack(load_blob(_job_path(jid)))
+        if wav is None or meta is None:
+            return
+        chat_id = meta.get("chat")
+        try:
+            clone_speech(chat_id, meta.get("text", ""), wav,
+                         voice_name=meta.get("voice_name"),
+                         ref_text=meta.get("ref_text", ""),
+                         params_override=meta.get("params_override") or None,
+                         record=True, voice_meta=meta.get("voice_meta") or None)
+        except Exception as e:
+            attempts = int(meta.get("attempts") or 0) + 1
+            if _is_quota_error(e):
+                # quota errors never expire the job — backoff 5m..60m, retry forever
+                delay = min(3600, 300 * (2 ** max(0, attempts - 1)))
+                _reschedule_job(jid, meta, wav, attempts, delay, e)
+                log.info("job %s quota-busy, retry in %ss (attempt %s)",
+                         jid[-6:], delay, attempts)
+            elif attempts >= 3:
+                delete_job(jid)
+                send(chat_id, f"❌ Queued clone failed after retries: {err_text(e)}\n"
+                              f"Text was: {(meta.get('text') or '')[:200]}")
+            else:
+                _reschedule_job(jid, meta, wav, attempts, 300, e)
+                log.warning("job %s failed (attempt %s): %s", jid[-6:], attempts, e)
+            return
+        delete_job(jid)
+        send(chat_id, "✅ Your queued clone is ready (sent above). "
+                      "No need to re-send — the bot retried it automatically.")
+    finally:
+        _JOB_RUNNING["on"] = False
+
+
+def maybe_process_queue():
+    """Called from the poll loop: start ONE due job in the pool if idle."""
+    if _JOB_RUNNING["on"]:
+        return
+    now = time.time()
+    due = [j for j in list_jobs() if float(j.get("next_try") or 0) <= now]
+    if not due:
+        return
+    _JOB_RUNNING["on"] = True
+    pool.submit(_run_job, due[0]["_id"])
+
+
+def cmd_jobs(chat_id):
+    jobs = list_jobs(chat_id)
+    if not jobs:
+        send(chat_id, "📭 No queued clones. Quota-failed clones wait here automatically — /jobs to check.")
+        return
+    lines = ["⏳ *Queued clones* (auto-retry when the voice engine frees up)", ""]
+    now = time.time()
+    for j in jobs:
+        wait = max(0, int(float(j.get("next_try") or now) - now)) // 60
+        lines.append(f"• `{j['_id'][-6:]}` [{j.get('voice_name') or 'staged'}] "
+                     f"{(j.get('text') or '')[:70]}\n"
+                     f"  attempts {j.get('attempts', 0)} · next try ~{wait} min · "
+                     f"cancel: /canceljob {j['_id'][-6:]}")
+    send(chat_id, "\n".join(lines))
+
+
+def cmd_canceljob(chat_id, arg):
+    token = (arg or "").strip()
+    if not token:
+        send(chat_id, "Usage: /canceljob <id from /jobs> · /clearjobs cancels all yours.")
+        return
+    for j in list_jobs(chat_id):
+        if j["_id"].endswith(token) or j["_id"] == token:
+            delete_job(j["_id"])
+            send(chat_id, f"🗑 Queued clone `{token}` cancelled.")
+            return
+    send(chat_id, f"❌ No queued clone matching `{token}`. /jobs to list.")
+
+
+def cmd_clearjobs(chat_id):
+    jobs = list_jobs(chat_id)
+    for j in jobs:
+        delete_job(j["_id"])
+    send(chat_id, f"🗑 Cleared {len(jobs)} queued clone(s)." if jobs else "📭 Queue already empty.")
 
 
 # ---------------------------------------------------------------- AI polish (Pollinations)
@@ -1906,8 +2145,35 @@ def do_clone(chat_id, text, voice_name=None, style_override=None, skip_autofix=F
         override["style"] = style_override
     if lang_override and lang_override != "auto":
         override["lang"] = lang_override
-    clone_speech(chat_id, text, wav, voice_name=label, ref_text=ref_text,
-                 params_override=override or None, voice_meta=meta)
+    try:
+        clone_speech(chat_id, text, wav, voice_name=label, ref_text=ref_text,
+                     params_override=override or None, voice_meta=meta)
+    except Exception as e:
+        if not _is_quota_error(e):
+            raise
+        q_override = dict(override)
+        q_override.setdefault("steps", 16)   # retry cheap first when quota frees
+        jid = enqueue_job(chat_id, text, wav, label, ref_text, q_override, meta)
+        if jid:
+            send(chat_id, "⏳ Voice engine GPU quota/session is busy right now — "
+                          "your clone is *QUEUED* and retries automatically. "
+                          "You'll get the voice note here when it's ready. "
+                          "/jobs to track · /canceljob <id> to cancel.")
+        else:
+            send(chat_id, "⏳ Voice engine busy and your queue is full (5) — "
+                          "/jobs to see it, /canceljob to free a slot, then resend.")
+        fb_voice = st.get("fallback_voice", "am_onyx") or "am_onyx"
+        if fb_voice != "off" and dominant_lang_code(text) == "en":
+            try:
+                fb_wav = kokoro_say(text, fb_voice)
+                with tempfile.TemporaryDirectory() as td:
+                    fb_ogg = wav_to_ogg(fb_wav, os.path.join(td, "fallback.ogg"))
+                    send_voice(chat_id, fb_ogg)
+                send(chat_id, "🔊 That was the emergency stock voice (Kokoro, local) "
+                              "while your real clone waits in the queue. "
+                              "/fallback off disables this.")
+            except Exception as fe:
+                log.warning("kokoro fallback failed: %s", err_text(fe))
 
 
 def preview_voice(chat_id, name, wav, ref_text="", voice_meta=None):
@@ -2526,6 +2792,9 @@ def cmd_status(chat_id):
     _stack_on = bool(chat_settings(chat_id).get("stack_on"))
     lines.append(f"🧩 Stacking: {'ON' if _stack_on else 'OFF'} "
                  f"(/stackmode {'off' if _stack_on else 'on'})")
+    _queued = len(list_jobs(chat_id))
+    if _queued:
+        lines.append(f"⏳ Queued clones: {_queued} (auto-retrying — /jobs)")
     st = chat_settings(chat_id)
     if st.get("last_voice"):
         lines.append(f"🔁 Last used: /{st['last_voice']}")
@@ -3101,6 +3370,14 @@ def dispatch(msg):
                                    "one line per voice note (max 10 lines).")
             elif cmd == "/status":
                 cmd_status(chat_id)
+            elif cmd == "/jobs":
+                cmd_jobs(chat_id)
+            elif cmd == "/canceljob":
+                cmd_canceljob(chat_id, arg)
+            elif cmd == "/clearjobs":
+                cmd_clearjobs(chat_id)
+            elif cmd == "/fallback":
+                cmd_fallback(chat_id, arg)
             elif cmd == "/lang":
                 cmd_lang(chat_id, arg)
             elif cmd == "/pronounce":
@@ -3182,6 +3459,10 @@ def main():
             log.info("run limit reached, draining, exiting cleanly")
             pool.shutdown(wait=True)
             return
+        try:
+            maybe_process_queue()
+        except Exception as e:
+            log.warning("queue process check failed: %s", e)
         try:
             r = requests.get(f"{API}/getUpdates",
                              params={"offset": offset, "timeout": 50,
