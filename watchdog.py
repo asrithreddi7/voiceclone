@@ -41,7 +41,7 @@ def _get(path, token, accept="application/vnd.github+json"):
         API + path,
         headers={"Authorization": f"Bearer {token}", "Accept": accept})
     with urllib.request.urlopen(req, timeout=30) as r:
-        return r.status(), r.read()
+        return r.status, r.read()
 
 
 def _latest_bot_success(token, repo):
